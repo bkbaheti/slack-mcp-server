@@ -25,6 +25,9 @@ type MCPServer struct {
 }
 
 const (
+	ToolDraftsCreate                = "drafts_create"
+	ToolDraftsList                  = "drafts_list"
+	ToolDraftsDelete                = "drafts_delete"
 	ToolConversationsHistory        = "conversations_history"
 	ToolConversationsReplies        = "conversations_replies"
 	ToolConversationsAddMessage     = "conversations_add_message"
@@ -53,6 +56,9 @@ const (
 )
 
 var ValidToolNames = []string{
+	ToolDraftsCreate,
+	ToolDraftsList,
+	ToolDraftsDelete,
 	ToolConversationsHistory,
 	ToolConversationsReplies,
 	ToolConversationsAddMessage,
@@ -152,6 +158,39 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 	// client finds out which workspaces are up.
 	if multi {
 		reg.addWorkspacesList()
+	}
+
+	if shouldAddTool(ToolDraftsCreate, enabledTools, "SLACK_MCP_DRAFTS_TOOL") {
+		s.AddTool(mcp.NewTool(ToolDraftsCreate,
+			mcp.WithDescription("Save an UNSENT draft in a Slack channel, DM or thread, for the user to review and send from Slack's Drafts & sent. Nothing is posted. Optional local files are uploaded privately (shared only when the user sends the draft). Text accepts paragraphs, '- ' bullets (indent nested bullets by two spaces), **bold**, `code` and [text](url) links. Needs a browser session (SLACK_MCP_XOXC_TOKEN/SLACK_MCP_XOXD_TOKEN or SLACK_MCP_SESSION_CREDS_COMMAND)."),
+			mcp.WithTitleAnnotation("Create Draft"),
+			mcp.WithDestructiveHintAnnotation(false),
+			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel or DM ID, or a resolvable name such as #general or @username_dm.")),
+			mcp.WithString("text", mcp.Required(), mcp.Description("Draft text in the markdown subset described above.")),
+			mcp.WithString("thread_ts", mcp.Description("Optional parent message timestamp to draft a thread reply.")),
+			mcp.WithBoolean("broadcast", mcp.Description("For thread replies: also send to the channel when the user sends it. Default false.")),
+			mcp.WithString("file_paths", mcp.Description("Optional comma-separated absolute paths of local files to attach (5 MB max each). Uploaded privately.")),
+			mcp.WithString("file_ids", mcp.Description("Optional comma-separated IDs of files already in Slack to attach.")),
+			mcp.WithString("replace_draft_id", mcp.Description("Slack keeps one unsent draft per channel. To replace the existing one, pass its ID from drafts_list; it is deleted before the new draft is saved.")),
+		), conversationsHandler.DraftsCreateHandler)
+	}
+
+	if shouldAddTool(ToolDraftsList, enabledTools, "SLACK_MCP_DRAFTS_TOOL") {
+		s.AddTool(mcp.NewTool(ToolDraftsList,
+			mcp.WithDescription("List the user's unsent Slack drafts (ID, channel, thread, text preview, attached file IDs). Needs a browser session."),
+			mcp.WithTitleAnnotation("List Drafts"),
+			mcp.WithReadOnlyHintAnnotation(true),
+			mcp.WithString("channel_id", mcp.Description("Optional channel or DM ID (or #name) to filter on.")),
+		), conversationsHandler.DraftsListHandler)
+	}
+
+	if shouldAddTool(ToolDraftsDelete, enabledTools, "SLACK_MCP_DRAFTS_TOOL") {
+		s.AddTool(mcp.NewTool(ToolDraftsDelete,
+			mcp.WithDescription("Delete one unsent Slack draft by ID (from drafts_list). Files attached to it are kept. Cannot be undone."),
+			mcp.WithTitleAnnotation("Delete Draft"),
+			mcp.WithDestructiveHintAnnotation(true),
+			mcp.WithString("draft_id", mcp.Required(), mcp.Description("Draft ID such as Dr0123ABCD, from drafts_list.")),
+		), conversationsHandler.DraftsDeleteHandler)
 	}
 
 	if shouldAddTool(ToolConversationsHistory, enabledTools, "") {
@@ -849,7 +888,8 @@ func buildLoggerMiddleware(logger *zap.Logger) server.ToolHandlerMiddleware {
 // reach a log: file text and message text of uploads and drafts. Add every new
 // tool that takes such content here.
 var redactedArguments = map[string][]string{
-	ToolFilesUpload: {"content", "initial_comment"},
+	ToolFilesUpload:  {"content", "initial_comment"},
+	ToolDraftsCreate: {"text"},
 }
 
 // redactedLogParams returns a copy of the call parameters that is safe to log:
