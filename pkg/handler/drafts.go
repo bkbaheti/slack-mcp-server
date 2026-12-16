@@ -80,9 +80,13 @@ func NewDraftsHandler(p *provider.ApiProvider, logger *zap.Logger, conv *Convers
 	return &DraftsHandler{apiProvider: p, logger: logger, conv: conv, store: store, ui: ui, apiBase: p.APIBase(), allowSessionCommand: allowSessionCommand}
 }
 
-const (
-	sessionCommandTimeout = 30 * time.Second
-	sessionCommandMaxOut  = 64 << 10
+const sessionCommandMaxOut = 64 << 10
+
+// Variables so tests can shorten them. WaitDelay bounds the wait for a child
+// that keeps the output pipe open after the command was killed.
+var (
+	sessionCommandTimeout   = 30 * time.Second
+	sessionCommandWaitDelay = 2 * time.Second
 )
 
 // limitWriter keeps at most max bytes and remembers when more came.
@@ -135,6 +139,8 @@ func runSessionCommand(ctx context.Context, command string) (*sessionCreds, erro
 	runCtx, cancel := context.WithTimeout(ctx, sessionCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, command)
+	cmd.WaitDelay = sessionCommandWaitDelay
+	ownProcessGroup(cmd)
 	out := &limitWriter{max: sessionCommandMaxOut}
 	cmd.Stdout = out
 	if err := cmd.Run(); err != nil {

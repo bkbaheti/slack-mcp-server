@@ -280,7 +280,7 @@ Delete a message that **you** sent. The tool first reads the message and refuses
 ### 22. drafts_create
 Save an **unsent** draft in a channel, DM or thread. Nothing is posted: the user reviews and sends it from Slack's "Drafts & sent". Optional local files are uploaded privately and only shared when the user sends the draft. Disabled unless `SLACK_MCP_DRAFTS_TOOL` is set or the tool is listed in `SLACK_MCP_ENABLED_TOOLS`.
 
-> **Note:** Slack only serves drafts to browser session tokens (`xoxc`/`xoxd`). With `SLACK_MCP_XOXC_TOKEN`/`SLACK_MCP_XOXD_TOKEN` this works as is. With an OAuth token, set `SLACK_MCP_SESSION_CREDS_COMMAND` to a command that prints `{"xoxc": "...", "d": "..."}`. Local files in `file_paths` go through the same checks and approvals as `files_upload`; see [Drafts and attachment approvals](#drafts-and-attachment-approvals).
+> **Note:** Slack only serves drafts to browser session tokens (`xoxc`/`xoxd`). With `SLACK_MCP_XOXC_TOKEN`/`SLACK_MCP_XOXD_TOKEN` this works as is. With an OAuth token in single-workspace mode, set `SLACK_MCP_SESSION_CREDS_COMMAND` to the path of an executable (no arguments) that prints `{"xoxc": "...", "d": "..."}`. Local files in `file_paths` go through the same checks and approvals as `files_upload`; see [Drafts and attachment approvals](#drafts-and-attachment-approvals).
 
 - **Parameters:**
   - `channel_id` (string, required): Channel or DM ID, or `#name` / `@username_dm`.
@@ -440,7 +440,7 @@ Approvals live in `SLACK_MCP_APPROVALS_FILE` (default `~/.config/slack-mcp/appro
 
 Keep `SLACK_MCP_APPROVALS_FILE` outside your project folders (the default is fine): the model could otherwise edit it with its file tools. The server refuses an approvals file that other users can write or that belongs to another user.
 
-The server never logs file content, `content` or `initial_comment`. It logs the path, size, channel and your decision.
+The server never logs file content, `content` or `initial_comment`. It logs the channel (for `files_upload` and `drafts_create`), the resolved path or paths, the size or sizes and your decision.
 
 ## Drafts and attachment approvals
 
@@ -457,7 +457,7 @@ Draft text is private until you send it: it is replaced by its length in the req
 `file_paths` (a comma-separated list of absolute paths) goes through the same checks as `files_upload`:
 
 - The files listed under [Files that are never uploaded](#files-that-are-never-uploaded) (`.env`, keys, protected folders, `.git`, and so on) are refused before anything else happens, with no dialog and no call to Slack. The limits `SLACK_MCP_FILES_UPLOAD_MAX_BYTES` and `SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS` apply as well.
-- A file location needs your approval in the session, exactly as for `files_upload`: the same dialog with `allow_once`, `allow_always` (with `path_scope` `file`, `folder` or `project`) and `deny`, the same project and the same approvals file. Locations that are already approved are not asked again. The first line of the dialog says what is attached where, for example `Attach 2 files to a draft in channel general (C123) in Procedure?`.
+- A file location needs your approval in the session, exactly as for `files_upload`: the same dialog with `allow_once`, `allow_always` (with `path_scope` `file`, `folder` or `project`) and `deny`, the same project and the same approvals file. Locations that are already approved are not asked again. The first line of the dialog says what is attached where, for example `Attach 2 files (1.2 KB total) to a draft in channel general (C123) in Procedure?` (for one file it names the file and its size).
 - No channel approval is asked, because nothing is posted: the files are uploaded without a channel and stay private until you send the draft.
 - Exactly the checked number of bytes of the opened file is uploaded. A draft takes at most 10 local files; a path repeated in `file_paths` counts once.
 - The first line of the dialog names the file and its size for one file (`Attach report.csv (26 B) to a draft in DM @x (D...) in Procedure?`), or gives the count and total size for several, with the names on the next line. The `folder` choice lists the exact folders that would be saved.
