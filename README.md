@@ -303,14 +303,14 @@ By default the server talks to one Slack workspace, taken from the `SLACK_MCP_*_
 ### 22. drafts_create
 Save an **unsent** draft in a channel, DM or thread. Nothing is posted: the user reviews and sends it from Slack's "Drafts & sent". Optional local files are uploaded privately and only shared when the user sends the draft. Disabled unless `SLACK_MCP_DRAFTS_TOOL` is set or the tool is listed in `SLACK_MCP_ENABLED_TOOLS`.
 
-> **Note:** Slack only serves drafts to browser session tokens (`xoxc`/`xoxd`). With `SLACK_MCP_XOXC_TOKEN`/`SLACK_MCP_XOXD_TOKEN` this works as is. With an OAuth token, set `SLACK_MCP_SESSION_CREDS_COMMAND` to a command that prints `{"xoxc": "...", "d": "..."}`.
+> **Note:** Slack only serves drafts to browser session tokens (`xoxc`/`xoxd`). With `SLACK_MCP_XOXC_TOKEN`/`SLACK_MCP_XOXD_TOKEN` this works as is. With an OAuth token, set `SLACK_MCP_SESSION_CREDS_COMMAND` to a command that prints `{"xoxc": "...", "d": "..."}`. Local files in `file_paths` go through the same checks and approvals as `files_upload`; see [Drafts and attachment approvals](#drafts-and-attachment-approvals).
 
 - **Parameters:**
   - `channel_id` (string, required): Channel or DM ID, or `#name` / `@username_dm`.
   - `text` (string, required): Paragraphs, `- ` bullets (two-space indent for nesting), `**bold**`, `` `code` `` and `[text](url)` links, converted to Slack rich text.
-  - `thread_ts` (string, optional): Parent message timestamp, to draft a thread reply.
-  - `broadcast` (boolean, optional): For thread replies, also send to the channel.
-  - `file_paths` (string, optional): Comma-separated absolute paths of local files to attach (5 MB max each).
+  - `thread_ts` (string, optional): Parent message timestamp in format `1234567890.123456`, to draft a thread reply.
+  - `reply_broadcast` (boolean, optional): For thread replies, also send to the channel when the draft is sent. Only with `thread_ts`; `true` without it is an error.
+  - `file_paths` (string, optional): Comma-separated absolute paths of local files to attach. Sensitive files are refused and the file locations need your approval in the session.
   - `file_ids` (string, optional): Comma-separated IDs of files already in Slack.
   - `replace_draft_id` (string, optional): Slack keeps one unsent draft per channel; pass the existing draft's ID (from `drafts_list`) to replace it.
 
@@ -422,6 +422,25 @@ These checks run first, cannot be approved, and show no dialog:
 
 The file is opened without following symlinks and checked again on the open file handle, including the handle's real path, so a file or parent folder swapped after the check is not uploaded. Exactly the checked number of bytes is sent.
 
+## Drafts and attachment approvals
+
+`drafts_create`, `drafts_list` and `drafts_delete` manage the **unsent** drafts of the signed-in user. They are off by default: set `SLACK_MCP_DRAFTS_TOOL` (`true`, `1` or `yes` for every channel, a comma-separated list of channel IDs to allow only those, `!C123` to block a channel) or list the tools in `SLACK_MCP_ENABLED_TOOLS`. The channel list applies to `drafts_create`. `drafts_create` and `drafts_delete` count as write tools: in many-workspaces mode they need the `workspace` argument or a channel that exists in one workspace only.
+
+Drafts are a Slack client API. They work only with a browser session: an `xoxc` token plus the `xoxd` cookie of the workspace (`SLACK_MCP_XOXC_TOKEN` and `SLACK_MCP_XOXD_TOKEN`, or `xoxc_token` and `xoxd_token` in the workspaces file). That pair is used for drafts even when an `xoxp` token is also set and is the one the server uses for everything else. OAuth user (`xoxp`) and bot (`xoxb`) tokens get `not_allowed_token_type` from Slack. If you run with an OAuth token only, set `SLACK_MCP_SESSION_CREDS_COMMAND` to a command that prints `{"xoxc": "...", "d": "..."}`; it is used for every workspace that has no `xoxc`/`xoxd` pair of its own.
+
+Draft text is private until you send it: it is replaced by its length in the request log.
+
+`thread_ts` has the same format as in `conversations_add_message`. `reply_broadcast` (also send the reply to the channel) works as in `conversations_add_message`: only with `thread_ts`, and `true` without `thread_ts` is an error.
+
+### Attaching local files
+
+`file_paths` (a comma-separated list of absolute paths) goes through the same checks as `files_upload`:
+
+- The files listed under [Files that are never uploaded](#files-that-are-never-uploaded) (`.env`, keys, protected folders, `.git`, and so on) are refused before anything else happens, with no dialog and no call to Slack. The limits `SLACK_MCP_FILES_UPLOAD_MAX_BYTES` and `SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS` apply as well.
+- A file location needs your approval in the session, exactly as for `files_upload`: the same dialog with `allow_once`, `allow_always` (with `path_scope` `file`, `folder` or `project`) and `deny`, the same project and the same approvals file. Locations that are already approved are not asked again. The first line of the dialog says what is attached where, for example `Attach 2 files to a draft in channel general (C123) in Procedure?`.
+- No channel approval is asked, because nothing is posted: the files are uploaded without a channel and stay private until you send the draft.
+- Exactly the checked number of bytes of the opened file is uploaded.
+
 ### Where approvals are saved and how to revoke them
 
 Approvals live in `SLACK_MCP_APPROVALS_FILE` (default `~/.config/slack-mcp/approvals.json`, created with mode `0600`; the folder `0700`). The server rereads it on every upload, so edits take effect at once. To revoke an approval, delete its entry from the file (or the whole file):
@@ -476,8 +495,8 @@ The server never logs file content, `content` or `initial_comment`. It logs the 
 | `SLACK_MCP_APPROVALS_FILE`        | No        | `~/.config/slack-mcp/approvals.json` | Where `files_upload` saves the channels and file locations you approved, per project. `~` is expanded.                                                                                                                                                                  |
 | `SLACK_MCP_REACTION_TOOL`        | No        | `nil`                     | Enable `reactions_add` and `reactions_remove` tools by setting to `true` for all channels, a comma-separated list of channel IDs to whitelist specific channels, or use `!` before a channel ID to allow all except specified ones. If empty, the tools are only registered when explicitly listed in `SLACK_MCP_ENABLED_TOOLS`. |
 | `SLACK_MCP_ATTACHMENT_TOOL`      | No        | `nil`                     | Enable the `attachment_get_data` tool by setting to `true`, `1`, or `yes`. Does not support channel-level restrictions. If empty, the tool is only registered when explicitly listed in `SLACK_MCP_ENABLED_TOOLS`. |
-| `SLACK_MCP_DRAFTS_TOOL`          | No        | `nil`                     | Enable `drafts_create`, `drafts_list` and `drafts_delete` with `true`, or a comma-separated channel ID allowlist for `drafts_create`. If empty, the tools are only registered when explicitly listed in `SLACK_MCP_ENABLED_TOOLS`. |
-| `SLACK_MCP_SESSION_CREDS_COMMAND` | No       | `nil`                     | For the drafts tools when the server runs with an OAuth token: a command that prints `{"xoxc": "...", "d": "..."}` for a signed-in browser session. Not needed with `SLACK_MCP_XOXC_TOKEN`/`SLACK_MCP_XOXD_TOKEN`. |
+| `SLACK_MCP_DRAFTS_TOOL`          | No        | `nil`                     | Enable `drafts_create`, `drafts_list` and `drafts_delete` with `true`/`1`/`yes`, or a comma-separated channel ID allowlist for `drafts_create` (`!C123` blocks a channel). Local attachments need your approval in the session. If empty, the tools are only registered when explicitly listed in `SLACK_MCP_ENABLED_TOOLS`. |
+| `SLACK_MCP_SESSION_CREDS_COMMAND` | No       | `nil`                     | For the drafts tools when the server runs with an OAuth token: a command that prints `{"xoxc": "...", "d": "..."}` for a signed-in browser session. Not needed when the workspace has `SLACK_MCP_XOXC_TOKEN`/`SLACK_MCP_XOXD_TOKEN`. |
 | `SLACK_MCP_MARK_TOOL`             | No        | `nil`                     | Enable the `conversations_mark` tool by setting to `true` or `1`. Disabled by default to prevent accidental marking of messages as read.                                                                                                                                                  |
 | `SLACK_MCP_USERS_CACHE`           | No        | `~/Library/Caches/slack-mcp-server/users_cache.json` (macOS)<br>`~/.cache/slack-mcp-server/users_cache.json` (Linux)<br>`%LocalAppData%/slack-mcp-server/users_cache.json` (Windows) | Path to the users cache file. Used to cache Slack user information to avoid repeated API calls on startup. |
 | `SLACK_MCP_CHANNELS_CACHE`        | No        | `~/Library/Caches/slack-mcp-server/channels_cache_v2.json` (macOS)<br>`~/.cache/slack-mcp-server/channels_cache_v2.json` (Linux)<br>`%LocalAppData%/slack-mcp-server/channels_cache_v2.json` (Windows) | Path to the channels cache file. Used to cache Slack channel information to avoid repeated API calls on startup. |
