@@ -50,6 +50,10 @@ clean: ## Clean up all build artifacts
 build: clean tidy format ## Build the project
 	go build $(COMMON_BUILD_ARGS) -o ./build/$(BINARY_NAME) ./cmd/slack-mcp-server
 
+.PHONY: install-local
+install-local: ## Build and run as a local macOS launchd service (ARGS="--show-key", "--dry-run", "--uninstall")
+	./scripts/install-local.sh $(ARGS)
+
 .PHONY: build-all-platforms
 build-all-platforms: clean tidy format ## Build the project for all platforms
 	$(foreach os,$(OSES),$(foreach arch,$(ARCHS), \
