@@ -446,13 +446,3 @@ func NewHTTPClient(cookies []*http.Cookie, logger *zap.Logger) (*http.Client, er
 
 	return client, nil
 }
-
-// ProvideHTTPClient is NewHTTPClient for single-workspace startup: a
-// configuration error stops the process.
-func ProvideHTTPClient(cookies []*http.Cookie, logger *zap.Logger) *http.Client {
-	client, err := NewHTTPClient(cookies, logger)
-	if err != nil {
-		logger.Fatal("Invalid HTTP client configuration", zap.Error(err))
-	}
-	return client
-}

@@ -38,6 +38,34 @@ func (t Tokens) IsDemo() bool {
 	return t.Xoxp == "demo" || (t.Xoxc == "demo" && t.Xoxd == "demo")
 }
 
+// effective returns the token the provider authenticates with, by the
+// priority xoxp, xoxb, xoxc.
+func (t Tokens) effective() string {
+	switch {
+	case t.Xoxp != "":
+		return t.Xoxp
+	case t.Xoxb != "":
+		return t.Xoxb
+	default:
+		return t.Xoxc
+	}
+}
+
+// IsBotToken reports whether the effective token is a bot token. It matches
+// MCPSlackClient, so tools can be chosen before the workspace has started.
+func (t Tokens) IsBotToken() bool {
+	tok := t.effective()
+	return strings.HasPrefix(tok, "xoxb-") || strings.HasPrefix(tok, "xoxe.xoxb-")
+}
+
+// IsOAuth reports whether the effective token is an official OAuth token
+// (user or bot), as opposed to a browser session token.
+func (t Tokens) IsOAuth() bool {
+	tok := t.effective()
+	return strings.HasPrefix(tok, "xoxp-") || strings.HasPrefix(tok, "xoxb-") ||
+		strings.HasPrefix(tok, "xoxe.xoxp-") || strings.HasPrefix(tok, "xoxe.xoxb-")
+}
+
 // hasCredentials reports whether the tokens are enough to authenticate.
 func (t Tokens) hasCredentials() bool {
 	return t.Xoxp != "" || t.Xoxb != "" || (t.Xoxc != "" && t.Xoxd != "")

@@ -277,6 +277,7 @@ type MCPSlackClient struct {
 	isEnterprise bool
 	isOAuth      bool
 	isBotToken   bool
+	demo         bool // demo credentials: auth.test is answered locally
 	edgeFailed   bool // set when edge API fails; subsequent calls skip straight to standard API
 	teamEndpoint string
 }
@@ -375,7 +376,7 @@ func NewMCPSlackClient(authProvider auth.Provider, logger *zap.Logger) (*MCPSlac
 }
 
 func (c *MCPSlackClient) AuthTest() (*slack.AuthTestResponse, error) {
-	if os.Getenv("SLACK_MCP_XOXP_TOKEN") == "demo" || (os.Getenv("SLACK_MCP_XOXC_TOKEN") == "demo" && os.Getenv("SLACK_MCP_XOXD_TOKEN") == "demo") {
+	if c.demo {
 		return &slack.AuthTestResponse{
 			URL:          "https://_.slack.com",
 			Team:         "Demo Team",
@@ -652,7 +653,11 @@ func (c *MCPSlackClient) Raw() struct {
 // New builds the provider for the single workspace configured by the
 // SLACK_MCP_* token environment variables. Any failure stops the process.
 func New(transport string, logger *zap.Logger) *ApiProvider {
-	ap, err := NewFromTokens(transport, TokensFromEnv(), Options{AllowDemo: true}, logger)
+	tokens := TokensFromEnv()
+	if !tokens.hasCredentials() {
+		logger.Fatal("Authentication required: Either SLACK_MCP_XOXP_TOKEN, SLACK_MCP_XOXB_TOKEN, or both SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN must be provided")
+	}
+	ap, err := NewFromTokens(transport, tokens, Options{AllowDemo: true}, logger)
 	if err != nil {
 		logger.Fatal("Failed to create Slack provider", zap.Error(err))
 	}
@@ -706,7 +711,7 @@ func NewFromTokens(transport string, tokens Tokens, opts Options, logger *zap.Lo
 		)
 	default:
 		if tokens.Xoxc == "" || tokens.Xoxd == "" {
-			return nil, errors.New("authentication required: either SLACK_MCP_XOXP_TOKEN, SLACK_MCP_XOXB_TOKEN, or both SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN must be provided")
+			return nil, errors.New("authentication required: an xoxp token, an xoxb token, or both xoxc and xoxd tokens must be provided")
 		}
 
 		authProvider, err = auth.NewValueAuth(tokens.Xoxc, tokens.Xoxd)
@@ -740,6 +745,7 @@ func newWithAuth(transport string, authProvider auth.ValueAuth, opts Options, de
 
 	if demo {
 		logger.Info("Demo credentials are set, skip.")
+		client = &MCPSlackClient{demo: true}
 	} else {
 		client, err = NewMCPSlackClient(authProvider, logger)
 		if err != nil {
