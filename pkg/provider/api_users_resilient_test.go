@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/korotovsky/slack-mcp-server/pkg/provider/edge"
 	"github.com/slack-go/slack"
@@ -267,5 +268,103 @@ func TestUnitCheckpointUsers_WritesWhenNotReady(t *testing.T) {
 	var cached []slack.User
 	if err := json.Unmarshal(data, &cached); err != nil || len(cached) != 1 {
 		t.Fatalf("bad checkpoint contents: %s", data)
+	}
+}
+
+// newLoaderProvider builds a fresh provider over cachePath, as on a new process
+// start. Its fake server counts users.list requests and signals the first one,
+// so a triggered background refresh is observable without sleeping.
+func newLoaderProvider(t *testing.T, cachePath string) (*ApiProvider, *int32, chan struct{}) {
+	t.Helper()
+	var requests int32
+	first := make(chan struct{}, 1)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&requests, 1) == 1 {
+			first <- struct{}{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"members":[{"id":"UNEW","name":"new"}],"response_metadata":{"next_cursor":""}}`))
+	}))
+	t.Cleanup(ts.Close)
+	ap := &ApiProvider{
+		client:         &fakeUsersAPI{c: slack.New("xoxc-test", slack.OptionAPIURL(ts.URL+"/"))},
+		logger:         zap.NewNop(),
+		usersCachePath: cachePath,
+		cacheTTL:       24 * time.Hour,
+	}
+	return ap, &requests, first
+}
+
+// A partial roster (kept after retries are exhausted on a cold start) must not
+// look fresh to the next startup: it is served, but a refresh is triggered.
+func TestUnitPartialUsersCache_NextStartTreatsAsStale(t *testing.T) {
+	t.Setenv("SLACK_MCP_USERS_CHECKPOINT_PAGES", "1")
+	t.Setenv("SLACK_MCP_USERS_MAX_RETRIES", "1")
+
+	srv := &usersServer{totalPages: 6, usersPerPage: 10, fail500OnPage: 2, fail500Times: 1 << 30}
+	ap, cachePath, ts := newTestProvider(t, srv)
+	defer ts.Close()
+
+	if err := ap.fetchAndStoreUsers(context.Background()); err != nil {
+		t.Fatalf("cold start with a partial walk should keep the partial roster: %v", err)
+	}
+	info, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if age := time.Since(info.ModTime()); age <= 24*time.Hour {
+		t.Fatalf("partial cache must be older than the TTL, age=%v", age)
+	}
+
+	next, requests, first := newLoaderProvider(t, cachePath)
+	if err := next.refreshUsersInternal(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(next.usersSnapshot.Load().Users); got != 20 {
+		t.Fatalf("partial users should still be served, got %d want 20", got)
+	}
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("expected a background refresh, saw %d requests", atomic.LoadInt32(requests))
+	}
+}
+
+// A checkpoint written mid-walk (e.g. before a crash) is stale for the same reason.
+func TestUnitCheckpointUsers_NextStartTreatsAsStale(t *testing.T) {
+	cachePath := filepath.Join(t.TempDir(), "users_cache.json")
+	ap := &ApiProvider{logger: zap.NewNop(), usersCachePath: cachePath}
+	ap.checkpointUsers([]slack.User{{ID: "UPARTIAL", Name: "partial"}})
+
+	next, _, first := newLoaderProvider(t, cachePath)
+	if err := next.refreshUsersInternal(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected a background refresh after loading a checkpoint")
+	}
+}
+
+// A complete walk leaves a fresh mtime, so the next start serves it without refreshing.
+func TestUnitCompleteUsersCache_NextStartIsFresh(t *testing.T) {
+	srv := &usersServer{totalPages: 3, usersPerPage: 10, fail500OnPage: -1}
+	ap, cachePath, ts := newTestProvider(t, srv)
+	defer ts.Close()
+
+	if err := ap.fetchAndStoreUsers(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	next, requests, _ := newLoaderProvider(t, cachePath)
+	if err := next.refreshUsersInternal(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(next.usersSnapshot.Load().Users); got != 30 {
+		t.Fatalf("expected 30 cached users, got %d", got)
+	}
+	if next.refreshingUsers.Load() || atomic.LoadInt32(requests) != 0 {
+		t.Fatal("a complete cache must not trigger a refresh")
 	}
 }

@@ -1008,6 +1008,20 @@ func usersRetryDelay(err error, attempt int) (time.Duration, bool) {
 	return 0, false
 }
 
+// markUsersCacheStale backdates the users cache file's mtime to the epoch so the
+// next startup's TTL check treats it as expired. Staleness is judged only by
+// mtime, so without this a partial roster (checkpoint or kept partial result)
+// would be served as a fresh, complete cache until the TTL ran out. The users
+// already on disk are still loaded and served; only the refresh is forced.
+func (ap *ApiProvider) markUsersCacheStale() {
+	epoch := time.Unix(0, 0)
+	if err := os.Chtimes(ap.usersCachePath, epoch, epoch); err != nil {
+		ap.logger.Warn("Failed to mark partial users cache stale",
+			zap.String("cache_file", ap.usersCachePath),
+			zap.Error(err))
+	}
+}
+
 // checkpointUsers persists a partial roster mid-walk.
 //
 // Guarded on usersReady: when a usable cache already exists this is a background
@@ -1033,6 +1047,7 @@ func (ap *ApiProvider) checkpointUsers(list []slack.User) {
 			zap.Error(err))
 		return
 	}
+	ap.markUsersCacheStale()
 	ap.logger.Info("Checkpointed users cache",
 		zap.Int("count", len(list)),
 		zap.String("cache_file", ap.usersCachePath))
@@ -1207,8 +1222,13 @@ func (ap *ApiProvider) fetchAndStoreUsers(ctx context.Context) error {
 				zap.String("cache_file", ap.usersCachePath),
 				zap.Error(err))
 		} else {
+			if partial {
+				// Only a complete walk may leave a fresh mtime behind.
+				ap.markUsersCacheStale()
+			}
 			ap.logger.Info("Wrote users to cache",
 				zap.Int("count", len(list)),
+				zap.Bool("partial", partial),
 				zap.String("cache_file", ap.usersCachePath))
 		}
 	}
