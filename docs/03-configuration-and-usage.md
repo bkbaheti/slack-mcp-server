@@ -251,7 +251,7 @@ docker-compose up -d
 | Argument                    | Required ? | Description                                                                                                                                                                                                         |
 |-----------------------------|------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `--transport` or `-t`       | Yes        | Select transport for the MCP Server, possible values are: `stdio`, `sse`                                                                                                                                            |
-| `--enabled-tools` or `-e`   | No         | Comma-separated list of tools to register. If not set, all tools are registered. Runtime permissions (e.g., `SLACK_MCP_ADD_MESSAGE_TOOL`) are still enforced. Available tools: `conversations_history`, `conversations_replies`, `conversations_add_message`, `reactions_add`, `reactions_remove`, `attachment_get_data`, `conversations_search_messages`, `conversations_join`, `conversations_leave`, `conversations_unreads`, `conversations_mark`, `channels_list`, `channels_me`, `usergroups_list`, `usergroups_me`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `users_search`. |
+| `--enabled-tools` or `-e`   | No         | Comma-separated list of tools to register. If not set, all tools are registered. Runtime permissions (e.g., `SLACK_MCP_ADD_MESSAGE_TOOL`) are still enforced. Available tools: `conversations_history`, `conversations_replies`, `conversations_add_message`, `files_upload`, `reactions_add`, `reactions_remove`, `attachment_get_data`, `conversations_search_messages`, `conversations_join`, `conversations_leave`, `conversations_unreads`, `conversations_mark`, `channels_list`, `channels_me`, `usergroups_list`, `usergroups_me`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `users_search`. |
 
 ### Environment Variables
 
@@ -273,12 +273,16 @@ docker-compose up -d
 | `SLACK_MCP_ADD_MESSAGE_TOOL`      | No        | `nil`                     | Enable message posting via `conversations_add_message` by setting it to `true` for all channels, a comma-separated list of channel IDs to whitelist specific channels, or use `!` before a channel ID to allow all except specified ones. If empty, the tool is only registered when explicitly listed in `SLACK_MCP_ENABLED_TOOLS`. |
 | `SLACK_MCP_ADD_MESSAGE_MARK`      | No        | `nil`                     | When `conversations_add_message` is enabled (via `SLACK_MCP_ADD_MESSAGE_TOOL` or `SLACK_MCP_ENABLED_TOOLS`), setting this to `true` will automatically mark sent messages as read.                                                                                                        |
 | `SLACK_MCP_ADD_MESSAGE_UNFURLING` | No        | `nil`                     | Enable to let Slack unfurl posted links or set comma-separated list of domains e.g. `github.com,slack.com` to whitelist unfurling only for them. If text contains whitelisted and unknown domain unfurling will be disabled for security reasons.                                         |
+| `SLACK_MCP_FILES_UPLOAD_TOOL`     | No        | `nil`                     | Enable `files_upload`. `true`/`1`/`yes` turns it on for all channels (each channel still needs your approval in the session), a comma-separated list of channel IDs turns it on and treats those channels as approved, `!C123` blocks a channel. If empty, the tool is only registered when listed in `SLACK_MCP_ENABLED_TOOLS`. |
+| `SLACK_MCP_FILES_UPLOAD_MAX_BYTES` | No       | `26214400` (25 MiB)       | Largest upload `files_upload` accepts, for files and for `content`.                                                                                                                                                                                                                       |
+| `SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS` | No | `nil`                     | Comma-separated extra file extensions `files_upload` refuses, for example `.sqlite,.db`. Adds to the built-in list; cannot remove from it.                                                                                                                                                  |
+| `SLACK_MCP_APPROVALS_FILE`        | No        | `~/.config/slack-mcp/approvals.json` | Where `files_upload` saves the channels and file locations you approved, per project. `~` is expanded.                                                                                                                                                                  |
 | `SLACK_MCP_USERS_CACHE`           | No        | `.users_cache.json`       | Path to the users cache file. Used to cache Slack user information to avoid repeated API calls on startup.                                                                                                                                                                                |
 | `SLACK_MCP_CHANNELS_CACHE`        | No        | `.channels_cache_v2.json` | Path to the channels cache file. Used to cache Slack channel information to avoid repeated API calls on startup.                                                                                                                                                                          |
 | `SLACK_MCP_CACHE_TTL`             | No        | `24h`                     | Cache time-to-live. Supports duration format (`24h`, `30m`) or seconds (`3600`). Set to `0` to disable TTL (cache forever). When the cache expires, stale data is served immediately while a background refresh fetches fresh data.                                                       |
 | `SLACK_MCP_MIN_REFRESH_INTERVAL`  | No        | `30s`                     | Minimum interval between forced cache refreshes. Prevents API abuse from repeated force-refresh requests. Supports duration format (`30s`, `1m`) or seconds (`60`). Set to `0` to disable rate limiting.                                                                                  |
 | `SLACK_MCP_LOG_LEVEL`             | No        | `info`                    | Log-level for stdout or stderr. Valid values are: `debug`, `info`, `warn`, `error`, `panic` and `fatal`                                                                                                                                                                                   |
-| `SLACK_MCP_ENABLED_TOOLS`         | No        | `nil`                     | Comma-separated list of tools to register. If empty, all read-only tools and usergroups tools are registered; write tools (`conversations_add_message`, `reactions_add`, `reactions_remove`, `attachment_get_data`) require their specific env var to be set OR must be explicitly listed here. When a write tool is listed here, it's enabled without channel restrictions. Available tools: `conversations_history`, `conversations_replies`, `conversations_add_message`, `reactions_add`, `reactions_remove`, `attachment_get_data`, `conversations_search_messages`, `conversations_join`, `conversations_leave`, `conversations_unreads`, `conversations_mark`, `channels_list`, `channels_me`, `usergroups_list`, `usergroups_me`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `users_search`. |
+| `SLACK_MCP_ENABLED_TOOLS`         | No        | `nil`                     | Comma-separated list of tools to register. If empty, all read-only tools and usergroups tools are registered; write tools (`conversations_add_message`, `reactions_add`, `reactions_remove`, `attachment_get_data`) require their specific env var to be set OR must be explicitly listed here. When a write tool is listed here, it's enabled without channel restrictions. Available tools: `conversations_history`, `conversations_replies`, `conversations_add_message`, `files_upload`, `reactions_add`, `reactions_remove`, `attachment_get_data`, `conversations_search_messages`, `conversations_join`, `conversations_leave`, `conversations_unreads`, `conversations_mark`, `channels_list`, `channels_me`, `usergroups_list`, `usergroups_me`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `users_search`. |
 
 ### Many workspaces from one server
 
@@ -301,7 +305,7 @@ By default the server talks to one Slack workspace, taken from the `SLACK_MCP_*_
 - A bad config (invalid JSON, bad or duplicate names, unknown default, a workspace without usable tokens, no workspaces, wrong file mode) stops startup.
 - `SLACK_MCP_USERS_CACHE` and `SLACK_MCP_CHANNELS_CACHE` are ignored in this mode (the server logs a warning). Each workspace caches under its own team ID.
 - Without `SLACK_MCP_WORKSPACES_FILE` nothing changes: tool schemas are the same and there is no `workspace` argument.
-- Policy variables (`SLACK_MCP_ADD_MESSAGE_TOOL`, `SLACK_MCP_REACTION_TOOL`, `SLACK_MCP_ENABLED_TOOLS` and the others) stay global. Channel IDs are unique across workspaces, so one allow-list can name channels from any workspace.
+- Policy variables (`SLACK_MCP_ADD_MESSAGE_TOOL`, `SLACK_MCP_FILES_UPLOAD_TOOL`, `SLACK_MCP_REACTION_TOOL`, `SLACK_MCP_ENABLED_TOOLS` and the others) stay global. Channel IDs are unique across workspaces, so one allow-list can name channels from any workspace.
 
 #### The `workspace` argument
 
@@ -323,7 +327,7 @@ For each call the server decides in this order:
 Write tools never use `default_workspace`. They need an explicit `workspace` or a channel that exists in exactly one workspace. Two more safety rules apply to write tools:
 
 - A write is placed from the channel only when every configured workspace is ready. If one is still loading its caches, or is in error, the call fails with `workspace hw is not ready (starting); pass workspace explicitly`, because that workspace could hold the same channel name or ID. Read tools keep inferring from the ready workspaces.
-- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The write tools are `conversations_add_message`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
+- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The write tools are `conversations_add_message`, `files_upload`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
 
 Search tools and unread tracking are not available for bot tokens, and saved items need `xoxc`/`xoxd` tokens. In multi-workspace mode such a tool is listed if at least one configured workspace can use it (decided from the token types in the file, not from which workspaces have started); a call routed to a workspace that cannot returns a clear error. The set of tools and the `workspace` enum never change while the server runs. The team names in the `workspace` description are those known when the server starts.
 
@@ -346,6 +350,49 @@ One workspace failing does not stop the others, and the HTTP and SSE servers nev
 
 In multi-workspace mode the resources are registered once per configured workspace, using the configured name in the URI: `slack://hw/channels`, `slack://hw/users`, `slack://pro/channels`, `slack://pro/users`. In single-workspace mode the URI uses the Slack subdomain, as before.
 
+### Uploading files and approvals
+
+`files_upload` lets the model send a file to Slack, but only to channels and file locations that **you** approved for the current project. The model cannot approve anything: the approval is a dialog that your MCP client shows to you (MCP elicitation), and there is no tool that adds an approval.
+
+Requirements and how it works:
+
+- The client must support elicitation and roots. Claude Code v2.1.76 or later does, over stdio and over HTTP. In `claude -p` (no human to ask) elicitation is cancelled, so only approvals that are already saved work there.
+- The **project** is the first root the client reports (Claude Code reports the session's working directory). If the client reports no root, there is no project: only "allow once" is offered and nothing is saved.
+- A **channel** needs approval unless it is listed in `SLACK_MCP_FILES_UPLOAD_TOOL` (for example `C123,C456`) or was approved earlier for this project and workspace (saved under the Slack team ID, so renaming a workspace in your config keeps its approvals). `SLACK_MCP_FILES_UPLOAD_TOOL=true` turns the tool on but approves no channel. A channel written as `!C123` is blocked outright.
+- A **file location** (only with `file_path`) needs approval unless the resolved path is a saved file, or is inside a saved folder, of this project. Folders match whole path parts: `/a/b` does not cover `/a/bc`. Uploading `content` needs no path approval.
+- When something needs approval, you get one dialog with the workspace, channel, file, size and project. Choose `allow_once` (upload, remember nothing), `allow_always` (upload and save the channel and the file location for this project; `path_scope` picks `file`, `folder` or `project`) or `deny` (nothing is uploaded and the model is told not to retry). Declining, cancelling or not answering also denies.
+
+#### Files that are never uploaded
+
+These checks run first, cannot be approved, and show no dialog:
+
+- A path that does not exist, is a folder, or is not a regular file.
+- A file whose path, after resolving symlinks, is inside `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.config/gh`, `~/.password-store`, `~/.config/slack-mcp` (this server's own config, including the approvals file), `~/.claude`, `~/.claude.json`, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/LaunchAgents`, `~/Library/Application Support/Google/Chrome`, `~/Library/Application Support/Firefox`, `/etc`, `/private/etc`, or any `.git` folder.
+- Extensions `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`, `.kdb`, `.ppk`, `.gpg`, `.pgp`, `.asc`, `.ovpn`, `.mobileprovision`, `.tfstate` (any case).
+- Names `.env` and `.env.*`, `.envrc`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519` (the `.pub` files are allowed), `credentials`, `.bash_history`, `.zsh_history`. The same names are refused as the upload `filename`.
+- Anything over `SLACK_MCP_FILES_UPLOAD_MAX_BYTES` (default 25 MiB, also for `content`).
+- Extensions you add with `SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS`. This only adds to the list; the defaults cannot be removed.
+
+The file is opened without following symlinks and checked again on the open file handle, so a file swapped after the check is not uploaded.
+
+#### Where approvals are saved and how to revoke them
+
+Approvals live in `SLACK_MCP_APPROVALS_FILE` (default `~/.config/slack-mcp/approvals.json`, created with mode `0600`; the folder `0700`). The server rereads it on every upload, so edits take effect at once. To revoke an approval, delete its entry from the file (or the whole file):
+
+```json
+{
+  "version": 1,
+  "projects": {
+    "/Users/me/projects/app": {
+      "channels": { "T1TQVQ3C0": ["C3WQVA3M5"] },
+      "paths": [ { "path": "/Users/me/projects/app", "scope": "folder" } ]
+    }
+  }
+}
+```
+
+The server never logs file content, `content` or `initial_comment`. It logs the path, size, channel and your decision.
+
 ### Tool Registration and Permissions
 
 #### Overview
@@ -354,7 +401,7 @@ Tools are controlled at two levels:
 - **Registration** (`SLACK_MCP_ENABLED_TOOLS`) — determines which tools are visible to MCP clients
 - **Runtime permissions** (tool-specific env vars like `SLACK_MCP_ADD_MESSAGE_TOOL`) — channel restrictions for write tools
 
-Write tools (`conversations_add_message`, `reactions_add`, `reactions_remove`, `attachment_get_data`) are **not registered by default** to prevent accidental exposure. To enable them, you must either:
+Write tools (`conversations_add_message`, `files_upload`, `reactions_add`, `reactions_remove`, `attachment_get_data`) are **not registered by default** to prevent accidental exposure. To enable them, you must either:
 1. Set their specific environment variable (e.g., `SLACK_MCP_ADD_MESSAGE_TOOL`), or
 2. Explicitly list them in `SLACK_MCP_ENABLED_TOOLS`
 
