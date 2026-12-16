@@ -711,7 +711,7 @@ func NewFromTokens(transport string, tokens Tokens, opts Options, logger *zap.Lo
 		)
 	default:
 		if tokens.Xoxc == "" || tokens.Xoxd == "" {
-			return nil, errors.New("authentication required: an xoxp token, an xoxb token, or both xoxc and xoxd tokens must be provided")
+			return nil, errNoCredentials
 		}
 
 		authProvider, err = auth.NewValueAuth(tokens.Xoxc, tokens.Xoxd)

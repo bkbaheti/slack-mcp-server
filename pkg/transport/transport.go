@@ -334,18 +334,21 @@ func detectBrowserFromUserAgent(userAgent string) utls.ClientHelloID {
 	return utls.HelloChrome_Auto
 }
 
+// ErrInvalidConfig marks a configuration error that retrying cannot fix.
+var ErrInvalidConfig = errors.New("invalid configuration")
+
 // NewHTTPClient creates an HTTP client with optional uTLS support. It returns
 // an error for invalid proxy, TLS or certificate settings instead of exiting.
 func NewHTTPClient(cookies []*http.Cookie, logger *zap.Logger) (*http.Client, error) {
 	if os.Getenv("SLACK_MCP_PROXY") != "" && os.Getenv("SLACK_MCP_CUSTOM_TLS") != "" {
-		return nil, errors.New("SLACK_MCP_PROXY and SLACK_MCP_CUSTOM_TLS cannot be used together: custom TLS fingerprinting has no effect when using a proxy, as the target server sees the proxy's TLS handshake")
+		return nil, fmt.Errorf("%w: SLACK_MCP_PROXY and SLACK_MCP_CUSTOM_TLS cannot be used together: custom TLS fingerprinting has no effect when using a proxy, as the target server sees the proxy's TLS handshake", ErrInvalidConfig)
 	}
 
 	var proxy func(*http.Request) (*url.URL, error)
 	if proxyURL := os.Getenv("SLACK_MCP_PROXY"); proxyURL != "" {
 		parsed, err := url.Parse(proxyURL)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse SLACK_MCP_PROXY: %w", err)
+			return nil, fmt.Errorf("%w: failed to parse SLACK_MCP_PROXY: %v", ErrInvalidConfig, err)
 		}
 		proxy = http.ProxyURL(parsed)
 	}
@@ -364,7 +367,7 @@ func NewHTTPClient(cookies []*http.Cookie, logger *zap.Logger) (*http.Client, er
 	if localCertFile := os.Getenv("SLACK_MCP_SERVER_CA"); localCertFile != "" {
 		certs, err := ioutil.ReadFile(localCertFile)
 		if err != nil {
-			return nil, fmt.Errorf("failed to read local certificate file %q: %w", localCertFile, err)
+			return nil, fmt.Errorf("%w: failed to read local certificate file %q: %v", ErrInvalidConfig, localCertFile, err)
 		}
 		if ok := rootCAs.AppendCertsFromPEM(certs); !ok {
 			logger.Warn("No certs appended, using system certs only")
@@ -374,7 +377,7 @@ func NewHTTPClient(cookies []*http.Cookie, logger *zap.Logger) (*http.Client, er
 	insecure := false
 	if os.Getenv("SLACK_MCP_SERVER_CA_INSECURE") != "" {
 		if localCertFile := os.Getenv("SLACK_MCP_SERVER_CA"); localCertFile != "" {
-			return nil, errors.New("SLACK_MCP_SERVER_CA and SLACK_MCP_SERVER_CA_INSECURE cannot be used together")
+			return nil, fmt.Errorf("%w: SLACK_MCP_SERVER_CA and SLACK_MCP_SERVER_CA_INSECURE cannot be used together", ErrInvalidConfig)
 		}
 		insecure = true
 	}

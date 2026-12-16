@@ -90,7 +90,7 @@ func (sv *supervisor) start(ctx context.Context, w provider.WorkspaceConfig, log
 			return p
 		}
 
-		transient := provider.IsTransientStartError(err)
+		transient := !provider.IsPermanentStartError(err)
 		sv.sink.SetWorkspaceError(w.Name, err, transient)
 		settle()
 
@@ -126,7 +126,7 @@ func (sv *supervisor) warmUp(ctx context.Context, name string, p *provider.ApiPr
 		}
 
 		err := sv.warm(ctx, p)
-		transient := err == nil || provider.IsTransientStartError(err)
+		transient := err == nil || !provider.IsPermanentStartError(err)
 		sv.sink.SetWarmupError(name, err, transient)
 		settle()
 		if err == nil {

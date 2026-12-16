@@ -177,7 +177,7 @@ func TestUnitSupervisorSettlesOnFirstFailureWhileStillRetrying(t *testing.T) {
 }
 
 func TestUnitSupervisorWarmupRetriesAndClearsTheError(t *testing.T) {
-	errRate := slack.SlackErrorResponse{Err: "ratelimited"}
+	errRate := errors.New("ratelimited")
 	h := newHarness(nil, []error{errRate, errRate, nil})
 	settled := h.run(false)
 

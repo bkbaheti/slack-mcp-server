@@ -7,12 +7,17 @@ import (
 	"os"
 	"regexp"
 	"strings"
+
+	"github.com/korotovsky/slack-mcp-server/pkg/transport"
 )
 
 // WorkspacesFileEnv names the env var that points to the workspaces file.
 const WorkspacesFileEnv = "SLACK_MCP_WORKSPACES_FILE"
 
 var workspaceNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// errNoCredentials is a configuration error: retrying cannot supply tokens.
+var errNoCredentials = fmt.Errorf("%w: authentication required: an xoxp token, an xoxb token, or both xoxc and xoxd tokens must be provided", transport.ErrInvalidConfig)
 
 // Tokens holds the Slack credentials of one workspace. The rules and priority
 // match the SLACK_MCP_*_TOKEN env vars: xoxp, then xoxb, then xoxc with xoxd.
