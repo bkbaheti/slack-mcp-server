@@ -390,3 +390,51 @@ func TestUnitRouterResolveUser(t *testing.T) {
 		assert.Equal(t, "hw", got.name)
 	})
 }
+
+func TestUnitRouterUserFormOnlyForStartTools(t *testing.T) {
+	newRouter := func(defaultName string) *router {
+		hw := withUsers(fakeEntry("hw", nil, nil), map[string]string{"UHW0001": "hwonly"})
+		pro := withUsers(fakeEntry("pro", nil, nil), map[string]string{"UPRO0001": "proonly"})
+		return newTestRouter(defaultName, hw, pro)
+	}
+	for _, tool := range []string{ToolConversationsAddMessage, ToolFilesUpload, ToolDraftsCreate} {
+		got, err := newRouter("").resolve(tool, map[string]any{"channel_id": "UPRO0001"})
+		require.NoError(t, err, tool)
+		assert.Equal(t, "pro", got.name, tool)
+	}
+	// Other tools route as before: a user ID is not a channel.
+	for _, tool := range []string{ToolConversationsHistory, ToolConversationsUpdateMessage, ToolReactionsAdd, ToolConversationsMark} {
+		got, err := newRouter("hw").resolve(tool, map[string]any{"channel_id": "UPRO0001"})
+		if IsWriteTool(tool) {
+			require.Error(t, err, tool)
+			assert.Contains(t, err.Error(), "pass workspace", tool)
+		} else {
+			require.NoError(t, err, tool)
+			assert.Equal(t, "hw", got.name, "a read falls back to the default: "+tool)
+		}
+	}
+	// The mix-up guard is also only for the start tools.
+	_, err := newRouter("").resolve(ToolReactionsAdd, map[string]any{"workspace": "hw", "channel_id": "UPRO0001"})
+	require.NoError(t, err)
+	_, err = newRouter("").resolve(ToolConversationsAddMessage, map[string]any{"workspace": "hw", "channel_id": "UPRO0001"})
+	require.Error(t, err)
+}
+
+func TestUnitRouterHandleCollisionDMInOneUserInAnother(t *testing.T) {
+	newRouter := func() *router {
+		hw := fakeEntry("hw", []string{"DHW1"}, []string{"@alice"})
+		pro := withUsers(fakeEntry("pro", nil, nil), map[string]string{"UALICE2": "alice"})
+		return newTestRouter("", hw, pro)
+	}
+	_, err := newRouter().resolve(ToolConversationsAddMessage, map[string]any{"channel_id": "@alice"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "@alice is a DM in hw and a user in pro; pass workspace")
+
+	// An explicit workspace settles it, and reads keep today's rule.
+	got, err := newRouter().resolve(ToolConversationsAddMessage, map[string]any{"workspace": "pro", "channel_id": "@alice"})
+	require.NoError(t, err)
+	assert.Equal(t, "pro", got.name)
+	got, err = newRouter().resolve(ToolConversationsHistory, map[string]any{"channel_id": "@alice"})
+	require.NoError(t, err)
+	assert.Equal(t, "hw", got.name)
+}

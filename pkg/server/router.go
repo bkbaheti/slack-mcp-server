@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -251,7 +250,7 @@ func (r *router) choose(tool string, args map[string]any) (*wsEntry, error) {
 				return nil, fmt.Errorf("unknown workspace %q (valid: %s)", name, strings.Join(r.names(), ", "))
 			}
 			if write {
-				if err := r.checkChannelBelongsTo(e, channel); err != nil {
+				if err := r.checkChannelBelongsTo(tool, e, channel); err != nil {
 					return nil, err
 				}
 			}
@@ -260,7 +259,11 @@ func (r *router) choose(tool string, args map[string]any) (*wsEntry, error) {
 	}
 
 	// Rule 2: the channel.
-	if kind := channelKind(channel); kind != channelUnknown {
+	kind := channelKind(channel)
+	if kind == channelByUser && !startTools[tool] {
+		kind = channelUnknown
+	}
+	if kind != channelUnknown {
 		if write {
 			// A workspace that is not loaded could hold the channel too, so a
 			// write must not be placed by looking at the others only.
@@ -272,6 +275,11 @@ func (r *router) choose(tool string, args map[string]any) (*wsEntry, error) {
 		switch len(matches) {
 		case 0:
 		case 1:
+			if startTools[tool] && kind == channelByName {
+				if err := r.checkHandleCollision(matches[0], channel); err != nil {
+					return nil, err
+				}
+			}
 			return matches[0], nil
 		default:
 			names := make([]string, len(matches))
@@ -281,7 +289,7 @@ func (r *router) choose(tool string, args map[string]any) (*wsEntry, error) {
 			return nil, fmt.Errorf("channel %s exists in %s; pass %s", channel, joinWithAnd(names), workspaceArg)
 		}
 		// Not a known channel or DM: it may name a person to start a DM with.
-		if user, byID, ok := userForm(channel, kind); ok {
+		if user, byID, ok := userForm(channel, kind); ok && startTools[tool] {
 			matches := r.workspacesWithUser(user, byID)
 			switch len(matches) {
 			case 0:
@@ -317,7 +325,13 @@ const (
 	channelByUser
 )
 
-var userIDRe = regexp.MustCompile(`^[UW][A-Z0-9]{2,}$`)
+// startTools are the tools that can start a DM with a person, so only they
+// may name one in channel_id. Every other tool routes as it did before.
+var startTools = map[string]bool{
+	ToolConversationsAddMessage: true,
+	ToolFilesUpload:             true,
+	ToolDraftsCreate:            true,
+}
 
 // userForm says whether a channel argument can name a person: a user ID, or
 // an @handle. It returns the key for the users cache and whether it is an ID.
@@ -336,7 +350,7 @@ func userForm(channel string, kind channelForm) (user string, byID, ok bool) {
 // case nothing can be inferred.
 func channelKind(channel string) channelForm {
 	switch {
-	case userIDRe.MatchString(channel):
+	case provider.UserIDRe.MatchString(channel):
 		return channelByUser
 	case strings.HasPrefix(channel, "#"), strings.HasPrefix(channel, "@"):
 		return channelByName
@@ -360,8 +374,11 @@ func (r *router) firstNotReady() *wsEntry {
 // checkChannelBelongsTo is the guard for a write with an explicit workspace:
 // a channel ID that is not in the chosen workspace but is in another ready
 // one is most likely a mix-up, so the write is refused.
-func (r *router) checkChannelBelongsTo(chosen *wsEntry, channel string) error {
+func (r *router) checkChannelBelongsTo(tool string, chosen *wsEntry, channel string) error {
 	if channelKind(channel) == channelByUser {
+		if !startTools[tool] {
+			return nil
+		}
 		return r.checkUserBelongsTo(chosen, channel)
 	}
 	if channelKind(channel) != channelByID || chosen.hasChannel(channel, true) {
@@ -377,6 +394,25 @@ func (r *router) checkChannelBelongsTo(chosen *wsEntry, channel string) error {
 		return nil
 	}
 	return fmt.Errorf("channel %s belongs to workspace %s, not %s; pass the matching %s", channel, joinWithAnd(others), chosen.name, workspaceArg)
+}
+
+// checkHandleCollision refuses to guess when @handle is a DM in one workspace
+// and a person without a DM in another ready one: the caller may mean either.
+func (r *router) checkHandleCollision(dmIn *wsEntry, channel string) error {
+	if !strings.HasPrefix(channel, "@") {
+		return nil
+	}
+	handle := strings.TrimPrefix(channel, "@")
+	var others []string
+	for _, e := range r.entries {
+		if e != dmIn && e.isReady() && e.hasUser(handle, false) && !e.hasChannel(channel, false) {
+			others = append(others, e.name)
+		}
+	}
+	if len(others) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s is a DM in %s and a user in %s; pass %s", channel, dmIn.name, joinWithAnd(others), workspaceArg)
 }
 
 // checkUserBelongsTo is checkChannelBelongsTo for a user ID: a user the chosen

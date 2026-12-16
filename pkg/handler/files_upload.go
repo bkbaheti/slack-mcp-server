@@ -513,6 +513,10 @@ func channelLabelFor(p *provider.ApiProvider, channel string) string {
 			return fmt.Sprintf("%s %s (%s)", kind, printable(c.Name), channel)
 		}
 	}
+	// A DM this server started may have dropped out of the cache since.
+	if c, ok := p.OpenedDM(channel); ok && c.Name != "" {
+		return fmt.Sprintf("DM %s (%s)", printable(c.Name), channel)
+	}
 	return printable(channel)
 }
 

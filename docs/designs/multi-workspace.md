@@ -55,7 +55,7 @@ The router decides in this order:
    - A channel ID (starts with `C`, `D` or `G`): look it up in each workspace's channel cache. Exactly one match: use it.
    - A name (`#general`, `@user`): look it up by name in each workspace. Exactly one match: use it.
    - More than one match: error, "channel X exists in hw and pro; pass workspace".
-   - A user (a user ID starting with `U` or `W`, or an `@handle` that no workspace has as a DM): look it up in each workspace's users cache, by ID or by handle. Exactly one match: use it. More than one: error, "user X exists in hw and pro; pass workspace". No match: continue with rule 3 or 4. This is how `conversations_add_message`, `files_upload` and `drafts_create` can start a DM with a person.
+   - A user (a user ID starting with `U` or `W`, or an `@handle` that no workspace has as a DM): look it up in each workspace's users cache, by ID or by handle. Exactly one match: use it. More than one: error, "user X exists in hw and pro; pass workspace". No match: continue with rule 3 or 4. This applies only to `conversations_add_message`, `files_upload` and `drafts_create`, the tools that can start a DM with a person; every other tool routes as before. If `@handle` is a DM in one workspace and a user without a DM in another, a write is an error asking for `workspace`.
 3. Read tools only: use `default_workspace` if set.
 4. Otherwise: error, "pass workspace (one of: hw, pro)".
 

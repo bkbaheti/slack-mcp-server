@@ -25,8 +25,9 @@ type dmState struct {
 	opens    [][]string // the users of each conversations.open
 	openID   string
 	openErr  error
-	posted   []string // channels posted to
-	updated  []string // channels an edit was sent to
+	posted   []string          // channels posted to
+	updated  []string          // channels an edit was sent to
+	byUser   map[string]string // DM ID per user, when set
 	userInfo map[string]slack.User
 	infos    int
 }
@@ -40,6 +41,9 @@ func (a dmAPI) OpenConversationContext(_ context.Context, p *slack.OpenConversat
 	}
 	c := &slack.Channel{}
 	c.ID = a.st.openID
+	if d, ok := a.st.byUser[p.Users[0]]; ok {
+		c.ID = d
+	}
 	return c, false, false, nil
 }
 
@@ -99,7 +103,7 @@ func seedPeople(p *provider.ApiProvider, withDM bool) {
 		chans.Channels["DOLD1"] = provider.Channel{ID: "DOLD1", Name: "@harshita", IsIM: true, User: u.ID}
 		chans.ChannelsInv["@harshita"] = "DOLD1"
 	}
-	p.SeedCaches(users, chans)
+	p.SeedCachesForTest(users, chans)
 }
 
 func newConvWithDM(t *testing.T) (*ConversationsHandler, *provider.ApiProvider, *dmState) {
@@ -228,7 +232,8 @@ func TestUnitAddMessageAllowListRefusesNewDM(t *testing.T) {
 	_, err := ch.ConversationsAddMessageHandler(context.Background(),
 		callToolRequest(map[string]any{"channel_id": "U08SCV73LF6", "text": "hi"}))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not allowed for channel")
+	assert.Contains(t, err.Error(), `not allowed for channel "DNEW1"`)
+	assert.Equal(t, 1, st.openCount())
 	assert.Empty(t, st.posted)
 }
 
@@ -295,7 +300,8 @@ func TestUnitFilesUploadAllowListRefusesNewDM(t *testing.T) {
 
 	_, err := e.uploadText("@harshita")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not allowed for channel")
+	assert.Contains(t, err.Error(), `not allowed for channel "DNEW1"`)
+	assert.Equal(t, 1, st.openCount())
 	assert.Equal(t, 0, e.slack.callCount())
 }
 
@@ -341,7 +347,8 @@ func TestUnitDraftsCreateAllowListRefusesNewDM(t *testing.T) {
 
 	_, err := e.create(map[string]any{"channel_id": "@harshita"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not allowed for channel")
+	assert.Contains(t, err.Error(), `not allowed for channel "DNEW1"`)
+	assert.Equal(t, 1, st.openCount())
 	assert.Equal(t, 0, e.slack.callCount())
 }
 
@@ -355,4 +362,63 @@ func TestUnitDraftsCreateOpenErrorCreatesNothing(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not start a DM with @harshita")
 	assert.Equal(t, 0, e.slack.callCount())
+}
+
+// A refresh can replace the channels snapshot after the DM was opened and
+// leave the new DM out. The dialog must still name the person.
+func TestUnitOpenedDMLabelSurvivesSnapshotReplacement(t *testing.T) {
+	ch, p, _ := newConvWithDM(t)
+	seedPeople(p, false)
+	id, err := ch.resolveStartChannel(context.Background(), "@harshita")
+	require.NoError(t, err)
+	require.Equal(t, "DNEW1", id)
+
+	p.SeedCachesForTest(nil, &provider.ChannelsCache{Channels: map[string]provider.Channel{}, ChannelsInv: map[string]string{}})
+	assert.Equal(t, "DM @harshita (DNEW1)", channelLabelFor(p, "DNEW1"))
+}
+
+func TestUnitFilesUploadDialogNamesPersonAfterSnapshotReplacement(t *testing.T) {
+	st := newDMState()
+	e := newFilesEnvWith(t, func(base provider.SlackAPI) provider.SlackAPI { return dmAPI{SlackAPI: base, st: st} })
+	p := e.fh.apiProvider
+	seedPeople(p, false)
+	t.Setenv(envFilesUploadTool, "C123")
+	// The refresh lands right after the open: the new DM is not in it.
+	e.ui.answer = func(mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+		return respond(mcp.ElicitationResponseActionDecline)(mcp.ElicitationRequest{})
+	}
+	_, err := e.fh.conv.resolveStartChannel(context.Background(), "U08SCV73LF6")
+	require.NoError(t, err)
+	p.SeedCachesForTest(nil, &provider.ChannelsCache{Channels: map[string]provider.Channel{}, ChannelsInv: map[string]string{}})
+
+	_, err = e.uploadText("DNEW1")
+	require.Error(t, err)
+	require.Len(t, e.ui.asked, 1)
+	assert.Contains(t, e.ui.asked[0].Params.Message, "DM @harshita (DNEW1)")
+}
+
+// Concurrent opens each keep their DM in the cache.
+func TestUnitOpenDMConcurrentKeepsEveryDM(t *testing.T) {
+	_, p, st := newConvWithDM(t)
+	users := &provider.UsersCache{Users: map[string]slack.User{}, UsersInv: map[string]string{}}
+	for _, id := range []string{"UAAA1", "UBBB1", "UCCC1", "UDDD1"} {
+		users.Users[id] = slack.User{ID: id, Name: "n" + id}
+	}
+	p.SeedCachesForTest(users, &provider.ChannelsCache{Channels: map[string]provider.Channel{}, ChannelsInv: map[string]string{}})
+	ids := map[string]string{"UAAA1": "DA", "UBBB1": "DB", "UCCC1": "DC", "UDDD1": "DD"}
+	st.byUser = ids
+
+	var wg sync.WaitGroup
+	for u := range ids {
+		wg.Add(1)
+		go func(u string) {
+			defer wg.Done()
+			_, err := p.OpenDM(context.Background(), u)
+			assert.NoError(t, err)
+		}(u)
+	}
+	wg.Wait()
+	for u, d := range ids {
+		assert.Equal(t, u, p.ProvideChannelsMaps().Channels[d].User)
+	}
 }

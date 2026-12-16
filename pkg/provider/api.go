@@ -327,7 +327,7 @@ type ApiProvider struct {
 	lastForcedChannelsRefresh time.Time
 	channelsMu                sync.RWMutex // protects lastForcedChannelsRefresh
 	fetchChannelsMu           sync.Mutex   // serializes fetchAndStoreChannels calls
-	dmMu                      sync.Mutex   // serializes OpenDM's copy-on-write of the channels snapshot
+	openedDMs                 sync.Map     // DM ID -> Channel, for the DMs OpenDM started
 
 	// sleepFn waits for d or until ctx is done; nil means use the real timer.
 	// Injectable so tests can exercise 429 retries without real delays.
@@ -1684,29 +1684,49 @@ func (ap *ApiProvider) OpenDM(ctx context.Context, userID string) (Channel, erro
 	ch := mapChannel(opened.ID, opened.Name, opened.NameNormalized, "", "", userID, nil, 0,
 		true, false, false, false, users)
 
-	// Copy on write, as the refreshes do: readers hold an immutable snapshot.
-	ap.dmMu.Lock()
-	defer ap.dmMu.Unlock()
-	current := ap.channelsSnapshot.Load()
-	next := &ChannelsCache{
-		Channels:    make(map[string]Channel, len(current.Channels)+1),
-		ChannelsInv: make(map[string]string, len(current.ChannelsInv)+1),
+	// Remember the DM's label apart from the cache: a refresh that replaces
+	// the snapshot can drop a DM Slack does not list yet, and the approval
+	// dialogs must still name the person.
+	ap.openedDMs.Store(ch.ID, ch)
+
+	// Copy on write, as the refreshes do, and retry if a refresh (or another
+	// OpenDM) replaced the snapshot while this copy was made.
+	for {
+		current := ap.channelsSnapshot.Load()
+		next := &ChannelsCache{
+			Channels:    make(map[string]Channel, len(current.Channels)+1),
+			ChannelsInv: make(map[string]string, len(current.ChannelsInv)+1),
+		}
+		for k, v := range current.Channels {
+			next.Channels[k] = v
+		}
+		for k, v := range current.ChannelsInv {
+			next.ChannelsInv[k] = v
+		}
+		next.Channels[ch.ID] = ch
+		next.ChannelsInv[ch.Name] = ch.ID
+		if ap.channelsSnapshot.CompareAndSwap(current, next) {
+			return ch, nil
+		}
 	}
-	for k, v := range current.Channels {
-		next.Channels[k] = v
-	}
-	for k, v := range current.ChannelsInv {
-		next.ChannelsInv[k] = v
-	}
-	next.Channels[ch.ID] = ch
-	next.ChannelsInv[ch.Name] = ch.ID
-	ap.channelsSnapshot.Store(next)
-	return ch, nil
 }
 
-// SeedCaches replaces the in-memory caches. It is for tests of code that reads
-// them; nil leaves a cache as it is.
-func (ap *ApiProvider) SeedCaches(users *UsersCache, channels *ChannelsCache) {
+// OpenedDM returns a DM that OpenDM started, even if a later cache refresh no
+// longer lists it. It is for naming the DM in a dialog.
+func (ap *ApiProvider) OpenedDM(id string) (Channel, bool) {
+	v, ok := ap.openedDMs.Load(id)
+	if !ok {
+		return Channel{}, false
+	}
+	return v.(Channel), true
+}
+
+// UserIDRe is the shape of a Slack user ID.
+var UserIDRe = regexp.MustCompile(`^[UW][A-Z0-9]{2,}$`)
+
+// SeedCachesForTest replaces the in-memory caches. It is a test seam: nothing
+// in production calls it. A nil argument leaves that cache as it is.
+func (ap *ApiProvider) SeedCachesForTest(users *UsersCache, channels *ChannelsCache) {
 	if users != nil {
 		ap.usersSnapshot.Store(users)
 	}

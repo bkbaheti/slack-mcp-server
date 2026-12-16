@@ -1578,9 +1578,6 @@ func isChannelAllowed(channel string) bool {
 	return isChannelAllowedForConfig(channel, os.Getenv("SLACK_MCP_ADD_MESSAGE_TOOL"))
 }
 
-// userIDRe is the shape of a Slack user ID.
-var userIDRe = regexp.MustCompile(`^[UW][A-Z0-9]{2,}$`)
-
 // resolveStartChannel is resolveChannelID for the tools that can start a
 // conversation (conversations_add_message, files_upload, drafts_create). The
 // argument may also name a person: a user ID, or an @handle that is not an
@@ -1590,7 +1587,7 @@ var userIDRe = regexp.MustCompile(`^[UW][A-Z0-9]{2,}$`)
 func (ch *ConversationsHandler) resolveStartChannel(ctx context.Context, channel string) (string, error) {
 	var userID, handle string
 	switch {
-	case userIDRe.MatchString(channel):
+	case provider.UserIDRe.MatchString(channel):
 		userID = channel
 	case strings.HasPrefix(channel, "@"):
 		if cm := ch.apiProvider.ProvideChannelsMaps(); cm != nil {
