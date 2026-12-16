@@ -410,6 +410,47 @@
   },
   {
     "annotations": {
+      "title": "Update Message",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "description": "Edit an existing message you sent in a public channel, private channel, or direct message. Identify the message by channel_id and ts (original timestamp). Same formatting options as conversations_add_message.",
+    "inputSchema": {
+      "properties": {
+        "blocks": {
+          "description": "Raw Slack Block Kit JSON array for rich message formatting. When provided, this takes precedence over text/content_type for rendering. The text parameter becomes the notification fallback text.",
+          "type": "string"
+        },
+        "channel_id": {
+          "description": "ID of the channel in format Cxxxxxxxxxx or its name starting with #... or @... aka #general or @username_dm.",
+          "type": "string"
+        },
+        "content_type": {
+          "default": "text/markdown",
+          "description": "Content type of the new message. Default is 'text/markdown'. Allowed values: 'text/markdown', 'text/plain'. Ignored when blocks is provided.",
+          "type": "string"
+        },
+        "text": {
+          "description": "New message text in specified content_type format.",
+          "type": "string"
+        },
+        "ts": {
+          "description": "Timestamp of the message to edit, in format 1234567890.123456. This is the ts of the message returned when it was originally posted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel_id",
+        "ts"
+      ],
+      "type": "object"
+    },
+    "name": "conversations_update_message"
+  },
+  {
+    "annotations": {
       "readOnlyHint": false,
       "destructiveHint": true,
       "idempotentHint": false,
