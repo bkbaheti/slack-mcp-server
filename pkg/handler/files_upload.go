@@ -98,9 +98,10 @@ type uploadRequest struct {
 	size         int64
 }
 
-// normaliseFilesUploadConfig reads SLACK_MCP_FILES_UPLOAD_TOOL with the same
-// meaning as SLACK_MCP_ADD_MESSAGE_TOOL, plus "yes" for true.
-func normaliseFilesUploadConfig(raw string) string {
+// normaliseToolConfig reads the value of SLACK_MCP_FILES_UPLOAD_TOOL or
+// SLACK_MCP_DELETE_MESSAGE_TOOL with the same meaning as
+// SLACK_MCP_ADD_MESSAGE_TOOL, plus "yes" for true.
+func normaliseToolConfig(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if strings.EqualFold(raw, "yes") || strings.EqualFold(raw, "true") {
 		return "true"
@@ -109,7 +110,7 @@ func normaliseFilesUploadConfig(raw string) string {
 }
 
 func filesUploadConfig() (string, error) {
-	cfg := normaliseFilesUploadConfig(os.Getenv(envFilesUploadTool))
+	cfg := normaliseToolConfig(os.Getenv(envFilesUploadTool))
 	if cfg != "" {
 		return cfg, nil
 	}
@@ -300,9 +301,7 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 	scopes := fh.offeredScopes(guard, project, up, needPath, canPersist)
 	req := fh.buildElicitation(up, project, teamName, needChannel, needPath, canPersist, scopes)
 
-	ectx, cancel := context.WithTimeout(ctx, elicitationTimeout)
-	defer cancel()
-	res, err := fh.ui.Elicit(ectx, req)
+	res, err := askHuman(ctx, fh.ui, req)
 	if err != nil {
 		fh.logger.Warn("files_upload approval dialog failed", zap.Error(err))
 		return errors.New(errNoApproval)
@@ -453,9 +452,22 @@ func printable(s string) string {
 	}, s)
 }
 
-// channelLabel describes a channel for the dialog, like "DM @anna (D123)".
+// askHuman sends the form to the client and waits for the answer for at most
+// elicitationTimeout, so a client that never answers cannot hold a tool call
+// for ever. Both the upload and the delete confirmation use it.
+func askHuman(ctx context.Context, ui UploadInteractor, req mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+	ectx, cancel := context.WithTimeout(ctx, elicitationTimeout)
+	defer cancel()
+	return ui.Elicit(ectx, req)
+}
+
 func (fh *FilesHandler) channelLabel(channel string) string {
-	if cm := fh.apiProvider.ProvideChannelsMaps(); cm != nil {
+	return channelLabelFor(fh.apiProvider, channel)
+}
+
+// channelLabelFor describes a channel for a dialog, like "DM anna (D123)".
+func channelLabelFor(p *provider.ApiProvider, channel string) string {
+	if cm := p.ProvideChannelsMaps(); cm != nil {
 		if c, ok := cm.Channels[channel]; ok && c.Name != "" {
 			kind := "channel"
 			switch {

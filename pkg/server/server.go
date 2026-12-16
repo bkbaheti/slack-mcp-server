@@ -30,6 +30,7 @@ const (
 	ToolConversationsAddMessage     = "conversations_add_message"
 	ToolFilesUpload                 = "files_upload"
 	ToolConversationsUpdateMessage  = "conversations_update_message"
+	ToolConversationsDeleteMessage  = "conversations_delete_message"
 	ToolReactionsAdd                = "reactions_add"
 	ToolReactionsRemove             = "reactions_remove"
 	ToolAttachmentGetData           = "attachment_get_data"
@@ -57,6 +58,7 @@ var ValidToolNames = []string{
 	ToolConversationsAddMessage,
 	ToolFilesUpload,
 	ToolConversationsUpdateMessage,
+	ToolConversationsDeleteMessage,
 	ToolReactionsAdd,
 	ToolReactionsRemove,
 	ToolAttachmentGetData,
@@ -144,7 +146,7 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 	)
 
 	reg := newRegistry(s, workspaces, defaultWorkspace, multi, logger)
-	conv, chans, ugs, saved, files := bindConversations, bindChannels, bindUsergroups, bindSaved, bindFiles
+	conv, chans, ugs, saved, files, msgs := bindConversations, bindChannels, bindUsergroups, bindSaved, bindFiles, bindMessages
 
 	// workspaces_list is always there in multi-workspace mode: it is how a
 	// client finds out which workspaces are up.
@@ -287,6 +289,26 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 				mcp.Description("Raw Slack Block Kit JSON array for rich message formatting. When provided, this takes precedence over text/content_type for rendering. The text parameter becomes the notification fallback text."),
 			),
 		), conv((*handler.ConversationsHandler).ConversationsUpdateMessageHandler))
+	}
+
+	if shouldAddTool(ToolConversationsDeleteMessage, enabledTools, "SLACK_MCP_DELETE_MESSAGE_TOOL") {
+		reg.add(mcp.NewTool(ToolConversationsDeleteMessage,
+			mcp.WithDescription("Delete a message that you sent, in a public channel, private channel, or direct message. Identify the message by channel_id and ts. "+
+				"Only your own messages are deleted, never other people's. The user may be asked to confirm; if the user keeps the message, do not retry."),
+			mcp.WithTitleAnnotation("Delete Message"),
+			mcp.WithDestructiveHintAnnotation(true),
+			mcp.WithString("channel_id",
+				mcp.Required(),
+				mcp.Description("ID of the channel in format Cxxxxxxxxxx or its name starting with #... or @... aka #general or @username_dm."),
+			),
+			mcp.WithString("ts",
+				mcp.Required(),
+				mcp.Description("Timestamp of the message to delete, in format 1234567890.123456."),
+			),
+			mcp.WithString("thread_ts",
+				mcp.Description("Timestamp in format 1234567890.123456 of the thread's parent message. Optional; give it when the message to delete is a reply in a thread, so it can be found."),
+			),
+		), msgs((*handler.MessagesHandler).ConversationsDeleteMessageHandler))
 	}
 
 	if shouldAddTool(ToolReactionsAdd, enabledTools, "SLACK_MCP_REACTION_TOOL") {

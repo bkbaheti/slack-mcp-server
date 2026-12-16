@@ -44,6 +44,7 @@ type handlerSet struct {
 	ugs   *handler.UsergroupsHandler
 	saved *handler.SavedHandler // nil unless the token supports saved items
 	files *handler.FilesHandler
+	msgs  *handler.MessagesHandler
 }
 
 // handlerPicker selects one handler method of a workspace's handlerSet.
@@ -74,6 +75,10 @@ func bindUsergroups(m toolMethod[*handler.UsergroupsHandler]) handlerPicker {
 
 func bindFiles(m toolMethod[*handler.FilesHandler]) handlerPicker {
 	return bindMethod(func(hs *handlerSet) *handler.FilesHandler { return hs.files }, m)
+}
+
+func bindMessages(m toolMethod[*handler.MessagesHandler]) handlerPicker {
+	return bindMethod(func(hs *handlerSet) *handler.MessagesHandler { return hs.msgs }, m)
 }
 
 func bindSaved(m toolMethod[*handler.SavedHandler]) handlerPicker {
@@ -158,6 +163,7 @@ func (r *registry) newHandlerSet(p *provider.ApiProvider) *handlerSet {
 		ugs:   handler.NewUsergroupsHandler(p, r.logger),
 	}
 	hs.files = handler.NewFilesHandler(p, r.logger, hs.conv, r.approvals, r.ui)
+	hs.msgs = handler.NewMessagesHandler(p, r.logger, hs.conv, r.ui)
 	logger := r.logger
 	if requireBrowserToken(tokenKind{bot: p.IsBotToken(), oauth: p.IsOAuth()}) {
 		hs.saved = handler.NewSavedHandler(p, logger, hs.conv)

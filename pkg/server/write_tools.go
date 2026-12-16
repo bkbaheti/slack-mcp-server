@@ -11,6 +11,8 @@ import "slices"
 // workspace and could write to the wrong one.
 var WriteTools = []string{
 	ToolConversationsAddMessage,
+	ToolConversationsUpdateMessage,
+	ToolConversationsDeleteMessage,
 	ToolFilesUpload,
 	ToolReactionsAdd,
 	ToolReactionsRemove,
