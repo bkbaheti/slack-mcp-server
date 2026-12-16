@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/korotovsky/slack-mcp-server/pkg/approvals"
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
@@ -551,4 +552,39 @@ func TestUnitDraftsSessionCommandSingleMode(t *testing.T) {
 			assert.Equal(t, 0, e.slack.callCount())
 		})
 	}
+}
+
+func TestUnitDraftsSessionCommandWithChildrenStopsAtTimeout(t *testing.T) {
+	oldTimeout, oldDelay := sessionCommandTimeout, sessionCommandWaitDelay
+	sessionCommandTimeout, sessionCommandWaitDelay = 500*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() { sessionCommandTimeout, sessionCommandWaitDelay = oldTimeout, oldDelay })
+
+	// A wrapper that starts long-running children that hold the output pipe.
+	dir := t.TempDir()
+	cmd := filepath.Join(dir, "slow.sh")
+	require.NoError(t, os.WriteFile(cmd, []byte("#!/bin/sh\nsleep 30 &\nsleep 30\n"), 0o755))
+
+	start := time.Now()
+	_, err := runSessionCommand(context.Background(), cmd)
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), sessionCommandTimeout+sessionCommandWaitDelay+time.Second)
+}
+
+func TestUnitDraftsApprovalLogCarriesChannelPathAndSize(t *testing.T) {
+	e := newDraftsEnv(t)
+	core, logs := observer.New(zap.InfoLevel)
+	e.dh.logger = zap.New(core)
+	p := e.writeProjectFile("a.txt", "data")
+	e.ui.answer = accept(map[string]any{"decision": "allow_once"})
+
+	_, err := e.create(map[string]any{"file_paths": p})
+	require.NoError(t, err)
+	entries := logs.FilterMessageSnippet("approval answered").All()
+	require.Len(t, entries, 1)
+	ctxMap := entries[0].ContextMap()
+	assert.Equal(t, "allow_once", ctxMap["decision"])
+	assert.Equal(t, "C123", ctxMap["channel"])
+	assert.Equal(t, []any{p}, ctxMap["paths"])
+	assert.Equal(t, []any{int64(4)}, ctxMap["sizes"])
+	assert.NotContains(t, fmt.Sprint(ctxMap), "data")
 }

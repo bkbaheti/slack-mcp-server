@@ -321,7 +321,8 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 	if needPath {
 		grant.paths = []string{up.resolvedPath}
 	}
-	deps := approverDeps{ui: fh.ui, store: fh.store, logger: fh.logger, tool: "files_upload"}
+	deps := approverDeps{ui: fh.ui, store: fh.store, logger: fh.logger, tool: "files_upload",
+		fields: []zap.Field{zap.String("channel", up.channel), zap.String("path", up.resolvedPath), zap.Int64("size", up.size)}}
 	return deps.askApproval(ctx, req, canPersist, scopes, grant,
 		errNoApproval+" Or add the channel to SLACK_MCP_FILES_UPLOAD_TOOL.", errUserDenied)
 }

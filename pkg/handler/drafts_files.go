@@ -90,7 +90,12 @@ func (dh *DraftsHandler) authoriseFiles(ctx context.Context, files []*localFile,
 	_, teamName := dh.teamInfo.get(ctx, dh.apiProvider, dh.logger)
 	req := buildDraftFilesElicitation(files, needs, needPaths, channelLabelFor(dh.apiProvider, channel), teamName, project, canPersist, scopes)
 
-	deps := approverDeps{ui: dh.ui, store: dh.store, logger: dh.logger, tool: "drafts_create"}
+	var sizes []int64
+	for _, f := range files {
+		sizes = append(sizes, f.size)
+	}
+	deps := approverDeps{ui: dh.ui, store: dh.store, logger: dh.logger, tool: "drafts_create",
+		fields: []zap.Field{zap.String("channel", channel), zap.Strings("paths", needPaths), zap.Int64s("sizes", sizes)}}
 	return deps.askApproval(ctx, req, canPersist, scopes,
 		approvalGrant{project: project, paths: needPaths}, errNoApproval, errDraftsAttachDenied)
 }

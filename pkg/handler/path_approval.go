@@ -48,6 +48,9 @@ type approverDeps struct {
 	store  *approvals.Store
 	logger *zap.Logger
 	tool   string // for log lines
+	// fields are added to the log lines of an approval: channel, resolved
+	// paths and sizes. Never content.
+	fields []zap.Field
 }
 
 // pathsNeedingApproval returns, for each path, whether it is not yet approved
@@ -82,16 +85,16 @@ type approvalGrant struct {
 // cannot show a dialog; denied is the error text for a denial.
 func (d approverDeps) askApproval(ctx context.Context, req mcp.ElicitationRequest, canPersist bool, scopes []string, g approvalGrant, cannotAsk, denied string) error {
 	if !d.ui.SupportsElicitation(ctx) {
-		d.logger.Warn(d.tool + " needs approval but the client cannot be asked")
+		d.logger.Warn(d.tool+" needs approval but the client cannot be asked", d.fields...)
 		return errors.New(cannotAsk)
 	}
 	res, err := askHuman(ctx, d.ui, req)
 	if err != nil {
-		d.logger.Warn(d.tool+" approval dialog failed", zap.Error(err))
+		d.logger.Warn(d.tool+" approval dialog failed", append(d.fields, zap.Error(err))...)
 		return errors.New(errNoApproval)
 	}
 	decision, scope := parseAnswer(res, canPersist, scopes)
-	d.logger.Info(d.tool+" approval answered", zap.String("decision", decision))
+	d.logger.Info(d.tool+" approval answered", append(d.fields, zap.String("decision", decision))...)
 
 	switch decision {
 	case decisionAllowOnce:
