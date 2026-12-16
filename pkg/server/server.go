@@ -198,6 +198,10 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 			mcp.WithString("blocks",
 				mcp.Description("Raw Slack Block Kit JSON array for rich message formatting (rich_text lists, code blocks, etc.). When provided, this takes precedence over text/content_type for rendering. The text parameter becomes the notification fallback text."),
 			),
+			mcp.WithBoolean("reply_broadcast",
+				mcp.DefaultBool(false),
+				mcp.Description("Only with thread_ts: also post the thread reply to the channel (Slack's 'Also send to channel'). Use sparingly, it notifies the whole channel. Setting it to true without thread_ts is an error. Default false."),
+			),
 		), conversationsHandler.ConversationsAddMessageHandler)
 	}
 

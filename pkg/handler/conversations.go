@@ -94,11 +94,12 @@ type searchParams struct {
 }
 
 type addMessageParams struct {
-	channel     string
-	threadTs    string
-	text        string
-	contentType string
-	blocks      []slack.Block
+	channel        string
+	threadTs       string
+	text           string
+	contentType    string
+	blocks         []slack.Block
+	replyBroadcast bool
 }
 
 type addReactionParams struct {
@@ -219,9 +220,51 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 		return nil, err
 	}
 
+	options, err := buildAddMessageOptions(params, ch.logger)
+	if err != nil {
+		return nil, err
+	}
+
+	ch.logger.Debug("Posting Slack message",
+		zap.String("channel", params.channel),
+		zap.String("thread_ts", params.threadTs),
+		zap.String("content_type", params.contentType),
+		zap.Bool("reply_broadcast", params.replyBroadcast),
+	)
+	respChannel, respTimestamp, err := ch.apiProvider.Slack().PostMessageContext(ctx, params.channel, options...)
+	if err != nil {
+		ch.logger.Error("Slack PostMessageContext failed", zap.Error(err))
+		return nil, err
+	}
+
+	toolConfig := os.Getenv("SLACK_MCP_ADD_MESSAGE_MARK")
+	if toolConfig == "1" || toolConfig == "true" || toolConfig == "yes" {
+		err := ch.apiProvider.Slack().MarkConversationContext(ctx, params.channel, respTimestamp)
+		if err != nil {
+			ch.logger.Error("Slack MarkConversationContext failed", zap.Error(err))
+			return nil, err
+		}
+	}
+
+	if params.threadTs != "" && params.replyBroadcast {
+		return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s in thread %s and also sent it to the channel (ts=%s)", respChannel, params.threadTs, respTimestamp)), nil
+	}
+	if params.threadTs != "" {
+		return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s in thread %s (ts=%s)", respChannel, params.threadTs, respTimestamp)), nil
+	}
+	return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s (ts=%s)", respChannel, respTimestamp)), nil
+}
+
+// buildAddMessageOptions turns parsed add-message params into chat.postMessage options.
+func buildAddMessageOptions(params *addMessageParams, logger *zap.Logger) ([]slack.MsgOption, error) {
 	var options []slack.MsgOption
 	if params.threadTs != "" {
 		options = append(options, slack.MsgOptionTS(params.threadTs))
+		// reply_broadcast ("Also send to channel") only applies to thread
+		// replies. parseParamsToolAddMessage rejects it without thread_ts.
+		if params.replyBroadcast {
+			options = append(options, slack.MsgOptionBroadcast())
+		}
 	}
 
 	if params.blocks != nil {
@@ -239,7 +282,7 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 		case "text/markdown":
 			blocks, err := slackGoUtil.ConvertMarkdownTextToBlocks(params.text)
 			if err != nil {
-				ch.logger.Warn("Markdown parsing error", zap.Error(err))
+				logger.Warn("Markdown parsing error", zap.Error(err))
 				options = append(options, slack.MsgOptionDisableMarkdown())
 				options = append(options, slack.MsgOptionText(params.text, false))
 			} else {
@@ -251,37 +294,14 @@ func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Conte
 	}
 
 	unfurlOpt := os.Getenv("SLACK_MCP_ADD_MESSAGE_UNFURLING")
-	if text.IsUnfurlingEnabled(params.text, unfurlOpt, ch.logger) {
+	if text.IsUnfurlingEnabled(params.text, unfurlOpt, logger) {
 		options = append(options, slack.MsgOptionEnableLinkUnfurl())
 	} else {
 		options = append(options, slack.MsgOptionDisableLinkUnfurl())
 		options = append(options, slack.MsgOptionDisableMediaUnfurl())
 	}
 
-	ch.logger.Debug("Posting Slack message",
-		zap.String("channel", params.channel),
-		zap.String("thread_ts", params.threadTs),
-		zap.String("content_type", params.contentType),
-	)
-	respChannel, respTimestamp, err := ch.apiProvider.Slack().PostMessageContext(ctx, params.channel, options...)
-	if err != nil {
-		ch.logger.Error("Slack PostMessageContext failed", zap.Error(err))
-		return nil, err
-	}
-
-	toolConfig := os.Getenv("SLACK_MCP_ADD_MESSAGE_MARK")
-	if toolConfig == "1" || toolConfig == "true" || toolConfig == "yes" {
-		err := ch.apiProvider.Slack().MarkConversationContext(ctx, params.channel, respTimestamp)
-		if err != nil {
-			ch.logger.Error("Slack MarkConversationContext failed", zap.Error(err))
-			return nil, err
-		}
-	}
-
-	if params.threadTs != "" {
-		return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s in thread %s (ts=%s)", respChannel, params.threadTs, respTimestamp)), nil
-	}
-	return mcp.NewToolResultText(fmt.Sprintf("Successfully posted message to channel %s (ts=%s)", respChannel, respTimestamp)), nil
+	return options, nil
 }
 
 // ReactionsAddHandler adds an emoji reaction to a message
@@ -1783,6 +1803,12 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 		return nil, errors.New("thread_ts must be a valid timestamp in format 1234567890.123456")
 	}
 
+	replyBroadcast, err := parseReplyBroadcastArg(request, threadTs)
+	if err != nil {
+		ch.logger.Error("Invalid reply_broadcast", zap.Error(err))
+		return nil, err
+	}
+
 	msgText := request.GetString("text", "")
 	if msgText == "" {
 		// Backward compatibility with "payload" parameter
@@ -1833,11 +1859,12 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 	}
 
 	return &addMessageParams{
-		channel:     channel,
-		threadTs:    threadTs,
-		text:        msgText,
-		contentType: contentType,
-		blocks:      blocks,
+		channel:        channel,
+		threadTs:       threadTs,
+		text:           msgText,
+		contentType:    contentType,
+		blocks:         blocks,
+		replyBroadcast: replyBroadcast,
 	}, nil
 }
 
