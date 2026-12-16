@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 	"github.com/korotovsky/slack-mcp-server/pkg/server"
@@ -70,21 +69,15 @@ func main() {
 		)
 	}
 
-	p := provider.New(transport, logger)
-	s := server.NewMCPServer(p, logger, enabledTools)
-
-	if noCache {
-		p.SkipCache()
-		logger.Info("Cache loading disabled via --no-cache flag",
-			zap.String("context", "console"),
-		)
+	var (
+		s         *server.MCPServer
+		ready     func() bool // every started workspace has its caches ready
+		waitReady func()      // block until the caches are ready (stdio start)
+	)
+	if workspacesFile := os.Getenv(provider.WorkspacesFileEnv); workspacesFile != "" {
+		s, ready, waitReady = startMultiWorkspace(workspacesFile, transport, noCache, enabledTools, logger)
 	} else {
-		go func() {
-			var once sync.Once
-
-			newUsersWatcher(p, &once, logger)()
-			newChannelsWatcher(p, &once, logger)()
-		}()
+		s, ready, waitReady = startSingleWorkspace(transport, noCache, enabledTools, logger)
 	}
 
 	switch transport {
@@ -92,12 +85,7 @@ func main() {
 		// Wait for caches to be ready before accepting stdio requests.
 		// With stale-while-revalidate this exits in one tick (~100ms).
 		// On cold start (no cache), this blocks until the initial fetch completes.
-		for {
-			if ready, _ := p.IsReady(); ready {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
+		waitReady()
 		if err := s.ServeStdio(); err != nil {
 			logger.Fatal("Server error",
 				zap.String("context", "console"),
@@ -122,7 +110,7 @@ func main() {
 			zap.String("port", port),
 		)
 
-		if ready, _ := p.IsReady(); !ready {
+		if !ready() {
 			logger.Info("Slack MCP Server is still warming up caches",
 				zap.String("context", "console"),
 			)
@@ -153,7 +141,7 @@ func main() {
 			zap.String("port", port),
 		)
 
-		if ready, _ := p.IsReady(); !ready {
+		if !ready() {
 			logger.Info("Slack MCP Server is still warming up caches",
 				zap.String("context", "console"),
 			)
@@ -177,13 +165,13 @@ func main() {
 	}
 }
 
-func newUsersWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logger) func() {
+func newUsersWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logger, mode warmupMode) func() {
 	return func() {
 		logger.Info("Caching users collection...",
 			zap.String("context", "console"),
 		)
 
-		if os.Getenv("SLACK_MCP_XOXP_TOKEN") == "demo" || (os.Getenv("SLACK_MCP_XOXC_TOKEN") == "demo" && os.Getenv("SLACK_MCP_XOXD_TOKEN") == "demo") {
+		if mode.demoAllowed && provider.TokensFromEnv().IsDemo() {
 			logger.Info("Demo credentials are set, skip",
 				zap.String("context", "console"),
 			)
@@ -192,6 +180,13 @@ func newUsersWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logge
 
 		err := p.RefreshUsers(context.Background())
 		if err != nil {
+			if !mode.exitOnError {
+				logger.Error("Error booting provider; this workspace stays without a ready cache",
+					zap.String("context", "console"),
+					zap.Error(err),
+				)
+				return
+			}
 			logger.Fatal("Error booting provider",
 				zap.String("context", "console"),
 				zap.Error(err),
@@ -209,13 +204,13 @@ func newUsersWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logge
 	}
 }
 
-func newChannelsWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logger) func() {
+func newChannelsWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logger, mode warmupMode) func() {
 	return func() {
 		logger.Info("Caching channels collection...",
 			zap.String("context", "console"),
 		)
 
-		if os.Getenv("SLACK_MCP_XOXP_TOKEN") == "demo" || (os.Getenv("SLACK_MCP_XOXC_TOKEN") == "demo" && os.Getenv("SLACK_MCP_XOXD_TOKEN") == "demo") {
+		if mode.demoAllowed && provider.TokensFromEnv().IsDemo() {
 			logger.Info("Demo credentials are set, skip.",
 				zap.String("context", "console"),
 			)
@@ -224,6 +219,13 @@ func newChannelsWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Lo
 
 		err := p.RefreshChannels(context.Background())
 		if err != nil {
+			if !mode.exitOnError {
+				logger.Error("Error booting provider; this workspace stays without a ready cache",
+					zap.String("context", "console"),
+					zap.Error(err),
+				)
+				return
+			}
 			logger.Fatal("Error booting provider",
 				zap.String("context", "console"),
 				zap.Error(err),
