@@ -243,22 +243,19 @@ func (fh *FilesHandler) parseUpload(ctx context.Context, request mcp.CallToolReq
 	}
 
 	if filePath != "" {
-		resolved, err := guard.resolveFile(filePath)
+		lf, err := openLocal(guard, filePath)
 		if err != nil {
 			return nil, err
 		}
 		if filename == "" {
-			filename = filepath.Base(resolved)
+			filename = filepath.Base(lf.resolved)
 		}
 		if err := guard.checkName(filename); err != nil {
-			return nil, err
-		}
-		f, size, real, err := guard.openChecked(resolved)
-		if err != nil {
+			_ = lf.file.Close()
 			return nil, err
 		}
 		// The descriptor's own path is the one that is approved and shown.
-		up.file, up.resolvedPath, up.size = f, real, size
+		up.file, up.resolvedPath, up.size = lf.file, lf.resolved, lf.size
 	} else {
 		if filename == "" || filename == "." || filename == string(filepath.Separator) {
 			return nil, errors.New("filename is required when uploading content")
@@ -294,21 +291,19 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 	// be saved or matched.
 	canPersist := project != "" && (!needChannel || teamID != "")
 
-	if project != "" {
-		if needChannel && teamID != "" {
-			ok, err := fh.store.ChannelApproved(project, teamID, up.channel)
-			if err != nil {
-				return err
-			}
-			needChannel = !ok
+	if project != "" && needChannel && teamID != "" {
+		ok, err := fh.store.ChannelApproved(project, teamID, up.channel)
+		if err != nil {
+			return err
 		}
-		if needPath {
-			ok, err := fh.store.PathApproved(project, up.resolvedPath)
-			if err != nil {
-				return err
-			}
-			needPath = !ok
+		needChannel = !ok
+	}
+	if needPath {
+		needs, err := pathsNeedingApproval(fh.store, project, []string{up.resolvedPath})
+		if err != nil {
+			return err
 		}
+		needPath = needs[0]
 	}
 	if !needChannel && !needPath {
 		fh.logger.Info("files_upload approved by saved or configured approvals",
@@ -316,46 +311,19 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 		return nil
 	}
 
-	if !fh.ui.SupportsElicitation(ctx) {
-		fh.logger.Warn("files_upload needs approval but the client cannot be asked", zap.String("channel", up.channel))
-		return errors.New(errNoApproval + " Or add the channel to SLACK_MCP_FILES_UPLOAD_TOOL.")
-	}
-
 	scopes := fh.offeredScopes(guard, project, up, needPath, canPersist)
 	req := fh.buildElicitation(up, project, teamName, needChannel, needPath, canPersist, scopes)
 
-	res, err := askHuman(ctx, fh.ui, req)
-	if err != nil {
-		fh.logger.Warn("files_upload approval dialog failed", zap.Error(err))
-		return errors.New(errNoApproval)
+	grant := approvalGrant{project: project, teamID: teamID}
+	if needChannel {
+		grant.channelID = up.channel
 	}
-	decision, scope := parseAnswer(res, canPersist, scopes)
-	fh.logger.Info("files_upload approval answered",
-		zap.String("decision", decision), zap.String("channel", up.channel),
-		zap.String("path", up.resolvedPath), zap.Int64("size", up.size))
-
-	switch decision {
-	case decisionAllowOnce:
-		return nil
-	case decisionAllowAlways:
-		var grant *approvals.PathGrant
-		if needPath {
-			grant = grantFor(scope, project, up.resolvedPath)
-		}
-		channelID := ""
-		if needChannel {
-			channelID = up.channel
-		}
-		if err := fh.store.Save(project, teamID, channelID, grant); err != nil {
-			fh.logger.Error("cannot save the approval", zap.Error(err))
-			return fmt.Errorf("the upload was approved but the approval could not be saved, so nothing was uploaded: %w", err)
-		}
-		return nil
-	case decisionNoAnswer:
-		return errors.New(errNoApproval)
-	default:
-		return errors.New(errUserDenied)
+	if needPath {
+		grant.paths = []string{up.resolvedPath}
 	}
+	deps := approverDeps{ui: fh.ui, store: fh.store, logger: fh.logger, tool: "files_upload"}
+	return deps.askApproval(ctx, req, canPersist, scopes, grant,
+		errNoApproval+" Or add the channel to SLACK_MCP_FILES_UPLOAD_TOOL.", errUserDenied)
 }
 
 func (fh *FilesHandler) team(ctx context.Context) (string, string) {
@@ -600,64 +568,23 @@ func (fh *FilesHandler) buildElicitation(up *uploadRequest, project, teamName st
 		fmt.Fprintf(&b, "File location%s\n", needsTag(needPath))
 	}
 
-	b.WriteString("\nOptions for decision:\n")
-	b.WriteString("- allow_once: upload now and remember nothing.\n")
-	decisions := []string{decisionAllowOnce}
-	if canPersist {
-		decisions = append(decisions, decisionAllowAlways)
-		var saved []string
-		if needChannel {
-			saved = append(saved, "this channel")
-		}
-		if needPath {
-			saved = append(saved, "the file location chosen in path_scope")
-		}
-		fmt.Fprintf(&b, "- allow_always: upload now and remember %s for this project, so you are not asked again.\n", strings.Join(saved, " and "))
+	var saved []string
+	if needChannel {
+		saved = append(saved, "this channel")
 	}
-	decisions = append(decisions, decisionDeny)
-	b.WriteString("- deny: do not upload.\n")
-
-	props := map[string]any{
-		"decision": map[string]any{
-			"type":        "string",
-			"title":       "Decision",
-			"description": "allow_once, allow_always or deny",
-			"enum":        decisions,
-			"default":     decisionDeny,
-		},
+	if needPath {
+		saved = append(saved, "the file location chosen in path_scope")
 	}
-	required := []string{"decision"}
-
-	if len(scopes) > 0 {
-		b.WriteString("\nOptions for path_scope (used with allow_always):\n")
-		for _, s := range scopes {
-			switch s {
-			case pathScopeFile:
-				fmt.Fprintf(&b, "- file: only %s\n", printable(up.resolvedPath))
-			case pathScopeFolder:
-				fmt.Fprintf(&b, "- folder: every file in %s and below\n", printable(filepath.Dir(up.resolvedPath)))
-			case pathScopeProject:
-				fmt.Fprintf(&b, "- project: every file in %s and below\n", printable(project))
-			}
+	return decisionForm(&b, "upload", strings.Join(saved, " and "), canPersist, scopes, func(scope string) string {
+		switch scope {
+		case pathScopeFile:
+			return fmt.Sprintf("- file: only %s\n", printable(up.resolvedPath))
+		case pathScopeFolder:
+			return fmt.Sprintf("- folder: every file in %s and below\n", printable(filepath.Dir(up.resolvedPath)))
+		default:
+			return fmt.Sprintf("- project: every file in %s and below\n", printable(project))
 		}
-		props["path_scope"] = map[string]any{
-			"type":        "string",
-			"title":       "Path scope",
-			"description": "Which file location to remember when you choose allow_always",
-			"enum":        scopes,
-			"default":     pathScopeFile,
-		}
-		required = append(required, "path_scope")
-	}
-
-	return mcp.ElicitationRequest{Params: mcp.ElicitationParams{
-		Message: b.String(),
-		RequestedSchema: map[string]any{
-			"type":       "object",
-			"properties": props,
-			"required":   required,
-		},
-	}}
+	})
 }
 
 func needsTag(need bool) string {

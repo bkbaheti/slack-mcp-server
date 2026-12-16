@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 var draftsToolNames = []string{ToolDraftsCreate, ToolDraftsList, ToolDraftsDelete}
@@ -62,4 +63,25 @@ func TestUnitDraftsWriteToolsNeedAWorkspaceInMultiMode(t *testing.T) {
 		require.Contains(t, tools, tool)
 		assert.Contains(t, tools[tool].InputSchema.Properties, "workspace", tool)
 	}
+}
+
+func TestUnitSessionCommandWarnedAboutOnlyInMultiMode(t *testing.T) {
+	t.Setenv("SLACK_MCP_SESSION_CREDS_COMMAND", "/usr/local/bin/creds")
+	build := func(multi bool) *observer.ObservedLogs {
+		core, logs := observer.New(zap.WarnLevel)
+		logger := zap.New(core)
+		if multi {
+			NewMultiWorkspaceMCPServer("stdio", []Workspace{
+				{Name: "hw", Provider: newFakeProvider("HouseWorks")},
+				{Name: "pro", Provider: newFakeProvider("Procedure")},
+			}, "pro", logger, nil)
+		} else {
+			NewMCPServer(newFakeProvider("acme"), logger, nil)
+		}
+		return logs
+	}
+
+	logs := build(true)
+	require.Equal(t, 1, logs.FilterMessageSnippet("SLACK_MCP_SESSION_CREDS_COMMAND is ignored").Len())
+	assert.Zero(t, build(false).FilterMessageSnippet("SLACK_MCP_SESSION_CREDS_COMMAND").Len())
 }
