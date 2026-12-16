@@ -292,6 +292,19 @@ func newLoaderProvider(t *testing.T, cachePath string) (*ApiProvider, *int32, ch
 		usersCachePath: cachePath,
 		cacheTTL:       24 * time.Hour,
 	}
+	// A stale cache starts a background refresh that writes the cache file.
+	// Wait for it before the test ends, or it can write into t.TempDir()
+	// while the directory is being removed. Cleanups run last-in first-out,
+	// so this runs before the server closes and before the directory goes.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for ap.refreshingUsers.Load() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if ap.refreshingUsers.Load() {
+			t.Error("background users refresh did not finish")
+		}
+	})
 	return ap, &requests, first
 }
 
