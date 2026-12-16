@@ -253,6 +253,30 @@ Upload a local file, or text as a file, to a public channel, private channel or 
   - `thread_ts` (string, optional): Timestamp in format `1234567890.123456` of an existing message. The file is posted in its thread.
   - `workspace` (string, optional, many-workspaces mode only): Which workspace to use.
 
+### 20. conversations_update_message
+Edit a message you sent, in a public channel, private channel or direct message. The message is identified by `channel_id` and `ts`. Taken from upstream pull request #303.
+
+> **Note:** Editing is disabled by default. It is switched on and limited to channels by the same `SLACK_MCP_ADD_MESSAGE_TOOL` variable as `conversations_add_message` (or by listing the tool in `SLACK_MCP_ENABLED_TOOLS`).
+
+- **Parameters:**
+  - `channel_id` (string, required): ID of the channel in format `Cxxxxxxxxxx` or its name starting with `#...` or `@...`.
+  - `ts` (string, required): Timestamp of the message to edit, in format `1234567890.123456`. Send it as a string.
+  - `text` (string): New message text in the given `content_type`. Give `text` or `blocks`.
+  - `content_type` (string, default: "text/markdown"): `text/markdown` or `text/plain`. Ignored when `blocks` is given.
+  - `blocks` (string, optional): Raw Slack Block Kit JSON array. Takes precedence over `text` for rendering.
+  - `workspace` (string, optional, many-workspaces mode only): Which workspace to use.
+
+### 21. conversations_delete_message
+Delete a message that **you** sent. The tool first reads the message and refuses when its author is not the authenticated user, so it never deletes other people's messages, even with a token that could (workspace admins). Messages from bots and apps are refused too.
+
+> **Note:** Deleting is disabled by default. To enable it, set `SLACK_MCP_DELETE_MESSAGE_TOOL` to `true`, or to a comma-separated list of channel IDs (or `!C123` to block channels), or list `conversations_delete_message` in `SLACK_MCP_ENABLED_TOOLS`. If your MCP client supports elicitation, you are asked to confirm each delete (the dialog shows the channel, the first 200 characters of the text and the timestamp). Only an explicit `delete` deletes; declining, cancelling or no answer keeps the message. A client without elicitation support cannot ask, so setting the variable is the consent and the message is deleted.
+
+- **Parameters:**
+  - `channel_id` (string, required): ID of the channel in format `Cxxxxxxxxxx` or its name starting with `#...` or `@...`.
+  - `ts` (string, required): Timestamp of the message to delete, in format `1234567890.123456`.
+  - `thread_ts` (string, optional): Timestamp of the thread's parent message. Give it when the message is a reply in a thread, so that it can be found.
+  - `workspace` (string, optional, many-workspaces mode only): Which workspace to use.
+
 ## Many workspaces from one server
 
 By default the server talks to one Slack workspace, taken from the `SLACK_MCP_*_TOKEN` environment variables. To serve several workspaces from one process, set `SLACK_MCP_WORKSPACES_FILE` to a JSON file:
@@ -274,7 +298,7 @@ By default the server talks to one Slack workspace, taken from the `SLACK_MCP_*_
 - A bad config (invalid JSON, bad or duplicate names, unknown default, a workspace without usable tokens, no workspaces, wrong file mode) stops startup.
 - `SLACK_MCP_USERS_CACHE` and `SLACK_MCP_CHANNELS_CACHE` are ignored in this mode (the server logs a warning). Each workspace caches under its own team ID.
 - Without `SLACK_MCP_WORKSPACES_FILE` nothing changes: tool schemas are the same and there is no `workspace` argument.
-- Policy variables (`SLACK_MCP_ADD_MESSAGE_TOOL`, `SLACK_MCP_FILES_UPLOAD_TOOL`, `SLACK_MCP_REACTION_TOOL`, `SLACK_MCP_ENABLED_TOOLS` and the others) stay global. Channel IDs are unique across workspaces, so one allow-list can name channels from any workspace.
+- Policy variables (`SLACK_MCP_ADD_MESSAGE_TOOL`, `SLACK_MCP_DELETE_MESSAGE_TOOL`, `SLACK_MCP_FILES_UPLOAD_TOOL`, `SLACK_MCP_REACTION_TOOL`, `SLACK_MCP_ENABLED_TOOLS` and the others) stay global. Channel IDs are unique across workspaces, so one allow-list can name channels from any workspace.
 
 ### The `workspace` argument
 
@@ -296,7 +320,7 @@ For each call the server decides in this order:
 Write tools never use `default_workspace`. They need an explicit `workspace` or a channel that exists in exactly one workspace. Two more safety rules apply to write tools:
 
 - A write is placed from the channel only when every configured workspace is ready. If one is still loading its caches, or is in error, the call fails with `workspace hw is not ready (starting); pass workspace explicitly`, because that workspace could hold the same channel name or ID. Read tools keep inferring from the ready workspaces.
-- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The write tools are `conversations_add_message`, `files_upload`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
+- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The write tools are `conversations_add_message`, `conversations_update_message`, `conversations_delete_message`, `files_upload`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
 
 Search tools and unread tracking are not available for bot tokens, and saved items need `xoxc`/`xoxd` tokens. In multi-workspace mode such a tool is listed if at least one configured workspace can use it (decided from the token types in the file, not from which workspaces have started); a call routed to a workspace that cannot returns a clear error. The set of tools and the `workspace` enum never change while the server runs. The team names in the `workspace` description are those known when the server starts.
 
@@ -419,6 +443,7 @@ The server never logs file content, `content` or `initial_comment`. It logs the 
 | `SLACK_MCP_ADD_MESSAGE_TOOL`      | No        | `nil`                     | Enable message posting via `conversations_add_message` by setting it to `true` for all channels, a comma-separated list of channel IDs to whitelist specific channels, or use `!` before a channel ID to allow all except specified ones. If empty, the tool is only registered when explicitly listed in `SLACK_MCP_ENABLED_TOOLS`. |
 | `SLACK_MCP_ADD_MESSAGE_MARK`      | No        | `nil`                     | When `conversations_add_message` is enabled (via `SLACK_MCP_ADD_MESSAGE_TOOL` or `SLACK_MCP_ENABLED_TOOLS`), setting this to `true` will automatically mark sent messages as read.                                                                                                        |
 | `SLACK_MCP_ADD_MESSAGE_UNFURLING` | No        | `nil`                     | Enable to let Slack unfurl posted links or set comma-separated list of domains e.g. `github.com,slack.com` to whitelist unfurling only for them. If text contains whitelisted and unknown domain unfurling will be disabled for security reasons.                                         |
+| `SLACK_MCP_DELETE_MESSAGE_TOOL`   | No        | `nil`                     | Enable `conversations_delete_message`. `true`/`1`/`yes` turns it on for all channels, a comma-separated list of channel IDs limits it to those channels, `!C123` blocks a channel. Only your own messages are deleted, and a client that supports elicitation asks you to confirm each delete. If empty, the tool is only registered when listed in `SLACK_MCP_ENABLED_TOOLS`. `conversations_update_message` follows `SLACK_MCP_ADD_MESSAGE_TOOL`. |
 | `SLACK_MCP_FILES_UPLOAD_TOOL`     | No        | `nil`                     | Enable `files_upload`. `true`/`1`/`yes` turns it on for all channels (each channel still needs your approval in the session), a comma-separated list of channel IDs turns it on and treats those channels as approved, `!C123` blocks a channel. If empty, the tool is only registered when listed in `SLACK_MCP_ENABLED_TOOLS`. |
 | `SLACK_MCP_FILES_UPLOAD_MAX_BYTES` | No       | `26214400` (25 MiB)       | Largest upload `files_upload` accepts, for files and for `content`.                                                                                                                                                                                                                       |
 | `SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS` | No | `nil`                     | Comma-separated extra file extensions `files_upload` refuses, for example `.sqlite,.db`. Adds to the built-in list; cannot remove from it.                                                                                                                                                  |
@@ -430,7 +455,7 @@ The server never logs file content, `content` or `initial_comment`. It logs the 
 | `SLACK_MCP_CHANNELS_CACHE`        | No        | `~/Library/Caches/slack-mcp-server/channels_cache_v2.json` (macOS)<br>`~/.cache/slack-mcp-server/channels_cache_v2.json` (Linux)<br>`%LocalAppData%/slack-mcp-server/channels_cache_v2.json` (Windows) | Path to the channels cache file. Used to cache Slack channel information to avoid repeated API calls on startup. |
 | `SLACK_MCP_LOG_LEVEL`             | No        | `info`                    | Log-level for stdout or stderr. Valid values are: `debug`, `info`, `warn`, `error`, `panic` and `fatal`                                                                                                                                                                                   |
 | `SLACK_MCP_GOVSLACK`              | No        | `nil`                     | Set to `true` to enable [GovSlack](https://slack.com/solutions/govslack) mode. Routes API calls to `slack-gov.com` endpoints instead of `slack.com` for FedRAMP-compliant government workspaces.                                                                                          |
-| `SLACK_MCP_ENABLED_TOOLS`         | No        | `nil`                     | Comma-separated list of tools to register. If empty, all read-only tools and usergroups tools are registered; write tools (`conversations_add_message`, `reactions_add`, `reactions_remove`, `attachment_get_data`) require their specific env var OR must be explicitly listed here. When a write tool is listed here, it's enabled without channel restrictions. Available tools: `conversations_history`, `conversations_replies`, `conversations_add_message`, `files_upload`, `reactions_add`, `reactions_remove`, `attachment_get_data`, `conversations_search_messages`, `channels_list`, `usergroups_list`, `usergroups_me`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`. |
+| `SLACK_MCP_ENABLED_TOOLS`         | No        | `nil`                     | Comma-separated list of tools to register. If empty, all read-only tools and usergroups tools are registered; write tools (`conversations_add_message`, `reactions_add`, `reactions_remove`, `attachment_get_data`) require their specific env var OR must be explicitly listed here. When a write tool is listed here, it's enabled without channel restrictions. Available tools: `conversations_history`, `conversations_replies`, `conversations_add_message`, `conversations_update_message`, `conversations_delete_message`, `files_upload`, `reactions_add`, `reactions_remove`, `attachment_get_data`, `conversations_search_messages`, `channels_list`, `usergroups_list`, `usergroups_me`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`. |
 
 *You need one of: `xoxp` (user), `xoxb` (bot), or both `xoxc`/`xoxd` tokens for authentication.
 

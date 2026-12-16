@@ -78,3 +78,22 @@ func TestUnitSingleWorkspaceSchemasUnchanged(t *testing.T) {
 	require.JSONEq(t, string(want), string(got))
 	require.Equal(t, string(want), string(got)+"\n", "byte-identical tools/list")
 }
+
+func TestUnitEditAndDeleteToolsRegistration(t *testing.T) {
+	t.Setenv("SLACK_MCP_ADD_MESSAGE_TOOL", "")
+	t.Setenv("SLACK_MCP_DELETE_MESSAGE_TOOL", "")
+	names := toolNames(t, NewMCPServer(newFakeProvider("acme"), zap.NewNop(), nil))
+	require.NotContains(t, names, ToolConversationsUpdateMessage)
+	require.NotContains(t, names, ToolConversationsDeleteMessage)
+
+	t.Setenv("SLACK_MCP_ADD_MESSAGE_TOOL", "true")
+	names = toolNames(t, NewMCPServer(newFakeProvider("acme"), zap.NewNop(), nil))
+	require.Contains(t, names, ToolConversationsUpdateMessage, "registered with add_message")
+	require.NotContains(t, names, ToolConversationsDeleteMessage)
+
+	t.Setenv("SLACK_MCP_ADD_MESSAGE_TOOL", "")
+	t.Setenv("SLACK_MCP_DELETE_MESSAGE_TOOL", "C123")
+	names = toolNames(t, NewMCPServer(newFakeProvider("acme"), zap.NewNop(), nil))
+	require.Contains(t, names, ToolConversationsDeleteMessage)
+	require.NotContains(t, names, ToolConversationsUpdateMessage)
+}
