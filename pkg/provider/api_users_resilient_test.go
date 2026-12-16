@@ -100,7 +100,7 @@ func newTestProvider(t *testing.T, srv *usersServer) (*ApiProvider, string, *htt
 
 // A transient 500 mid-walk must be retried, not abort the enumeration.
 // This is the exact failure that killed a 14-minute walk in the field.
-func TestFetchUsersResilient_RetriesTransient500(t *testing.T) {
+func TestUnitFetchUsersResilient_RetriesTransient500(t *testing.T) {
 	t.Setenv("SLACK_MCP_USERS_CHECKPOINT_PAGES", "2")
 	t.Setenv("SLACK_MCP_USERS_MAX_RETRIES", "5")
 
@@ -129,7 +129,7 @@ func TestFetchUsersResilient_RetriesTransient500(t *testing.T) {
 
 // Baseline: upstream's GetUsersContext aborts the whole walk on the same 500.
 // This documents the behaviour the patch changes.
-func TestUpstreamGetUsersContext_AbortsOn500(t *testing.T) {
+func TestUnitUpstreamGetUsersContext_AbortsOn500(t *testing.T) {
 	srv := &usersServer{totalPages: 5, usersPerPage: 10, fail500OnPage: 3, fail500Times: 1}
 	ts := httptest.NewServer(http.HandlerFunc(srv.handler))
 	defer ts.Close()
@@ -149,7 +149,7 @@ func TestUpstreamGetUsersContext_AbortsOn500(t *testing.T) {
 
 // When retries are exhausted, the collected roster must be kept and checkpointed
 // rather than thrown away.
-func TestFetchUsersResilient_KeepsPartialWhenRetriesExhausted(t *testing.T) {
+func TestUnitFetchUsersResilient_KeepsPartialWhenRetriesExhausted(t *testing.T) {
 	t.Setenv("SLACK_MCP_USERS_CHECKPOINT_PAGES", "1")
 	t.Setenv("SLACK_MCP_USERS_MAX_RETRIES", "2")
 
@@ -185,7 +185,7 @@ func TestFetchUsersResilient_KeepsPartialWhenRetriesExhausted(t *testing.T) {
 
 // A checkpoint must never overwrite an existing complete cache during a
 // background refresh, or a failed refresh would downgrade good data.
-func TestCheckpointUsers_DoesNotClobberReadyCache(t *testing.T) {
+func TestUnitCheckpointUsers_DoesNotClobberReadyCache(t *testing.T) {
 	dir := t.TempDir()
 	cachePath := filepath.Join(dir, "users_cache.json")
 	if err := os.WriteFile(cachePath, []byte(`[{"id":"UCOMPLETE"}]`), 0600); err != nil {
@@ -210,7 +210,7 @@ func TestCheckpointUsers_DoesNotClobberReadyCache(t *testing.T) {
 // write in fetchAndStoreUsers is unconditional, so a background refresh that
 // walks only part of the roster would still overwrite a complete cache through
 // that path. Exercises the whole function, not just the checkpoint helper.
-func TestFetchAndStoreUsers_PartialDoesNotClobberCompleteCache(t *testing.T) {
+func TestUnitFetchAndStoreUsers_PartialDoesNotClobberCompleteCache(t *testing.T) {
 	t.Setenv("SLACK_MCP_USERS_CHECKPOINT_PAGES", "1")
 	t.Setenv("SLACK_MCP_USERS_MAX_RETRIES", "1")
 
@@ -251,7 +251,7 @@ func TestFetchAndStoreUsers_PartialDoesNotClobberCompleteCache(t *testing.T) {
 }
 
 // Cold start (no usable cache) must checkpoint, since partial beats nothing.
-func TestCheckpointUsers_WritesWhenNotReady(t *testing.T) {
+func TestUnitCheckpointUsers_WritesWhenNotReady(t *testing.T) {
 	dir := t.TempDir()
 	cachePath := filepath.Join(dir, "users_cache.json")
 
