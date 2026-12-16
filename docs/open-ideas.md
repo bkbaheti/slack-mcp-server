@@ -2,7 +2,7 @@
 
 Ideas for improving this fork of the Slack MCP server. Add new ideas as we find them. When an idea is done, move it to "Done" with a link to the PR.
 
-Last updated: 16 Dec 2026.
+Last updated: 17 Dec 2026.
 
 ## How we run it today
 
@@ -10,6 +10,7 @@ Last updated: 16 Dec 2026.
 - Claude Code has one MCP server entry, `slack` (tools `mcp__slack__*`). Each tool is listed once and takes an optional `workspace` argument (`hw` or `pro`).
 - Workspaces and tokens: `~/.config/slack-mcp/workspaces.json` (mode 600). `pro` is the default for read tools. Write tools never use the default.
 - Binary: `~/.local/bin/slack-mcp-server`, built from this fork's `master`. Rebuild and restart with `make install-local` (keeps the API key and the existing settings).
+- Write tools turned on in the plist: post and edit (`SLACK_MCP_ADD_MESSAGE_TOOL`), uploads (`SLACK_MCP_FILES_UPLOAD_TOOL`, `SLACK_MCP_ATTACHMENT_TOOL`), drafts (`SLACK_MCP_DRAFTS_TOOL`) and, since 17 Dec 2026, message delete (`SLACK_MCP_DELETE_MESSAGE_TOOL`). Delete removes only your own messages and asks for confirmation in an interactive session; `claude -p` cannot ask, so there it deletes without asking.
 - Upload approvals: `~/.config/slack-mcp/approvals.json` (mode 600). Edit it to remove an approval.
 - Logs: `~/Library/Logs/slack-mcp/server.log`.
 - Upstream ([korotovsky/slack-mcp-server](https://github.com/korotovsky/slack-mcp-server)) has merged nothing since 14 May 2026. We take the upstream PRs we want into the fork ourselves, keeping their authors.
