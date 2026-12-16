@@ -152,15 +152,15 @@ func getMinRefreshInterval() time.Duration {
 // This ensures tokens are valid before proceeding and enables cache namespacing
 // to prevent cache contamination when using multiple Slack workspaces.
 // Returns an error if authentication fails - the server should not start with invalid credentials.
-func validateAuthAndGetTeamID(authProvider auth.Provider, logger *zap.Logger) (string, error) {
-	xoxpToken := os.Getenv("SLACK_MCP_XOXP_TOKEN")
-	xoxcToken := os.Getenv("SLACK_MCP_XOXC_TOKEN")
-	xoxdToken := os.Getenv("SLACK_MCP_XOXD_TOKEN")
-	if xoxpToken == "demo" || (xoxcToken == "demo" && xoxdToken == "demo") {
+func validateAuthAndGetTeamID(authProvider auth.Provider, demo bool, logger *zap.Logger) (string, error) {
+	if demo {
 		return "demo", nil
 	}
 
-	httpClient := transport.ProvideHTTPClient(authProvider.Cookies(), logger)
+	httpClient, err := transport.NewHTTPClient(authProvider.Cookies(), logger)
+	if err != nil {
+		return "", err
+	}
 	slackOpts := []slack.Option{slack.OptionHTTPClient(httpClient)}
 	if os.Getenv("SLACK_MCP_GOVSLACK") == "true" {
 		slackOpts = append(slackOpts, slack.OptionAPIURL("https://slack-gov.com/api/"))
@@ -277,6 +277,7 @@ type MCPSlackClient struct {
 	isEnterprise bool
 	isOAuth      bool
 	isBotToken   bool
+	demo         bool // demo credentials: auth.test is answered locally
 	edgeFailed   bool // set when edge API fails; subsequent calls skip straight to standard API
 	teamEndpoint string
 }
@@ -314,7 +315,10 @@ type ApiProvider struct {
 }
 
 func NewMCPSlackClient(authProvider auth.Provider, logger *zap.Logger) (*MCPSlackClient, error) {
-	httpClient := transport.ProvideHTTPClient(authProvider.Cookies(), logger)
+	httpClient, err := transport.NewHTTPClient(authProvider.Cookies(), logger)
+	if err != nil {
+		return nil, err
+	}
 
 	slackOpts := []slack.Option{slack.OptionHTTPClient(httpClient)}
 	if os.Getenv("SLACK_MCP_GOVSLACK") == "true" {
@@ -372,7 +376,7 @@ func NewMCPSlackClient(authProvider auth.Provider, logger *zap.Logger) (*MCPSlac
 }
 
 func (c *MCPSlackClient) AuthTest() (*slack.AuthTestResponse, error) {
-	if os.Getenv("SLACK_MCP_XOXP_TOKEN") == "demo" || (os.Getenv("SLACK_MCP_XOXC_TOKEN") == "demo" && os.Getenv("SLACK_MCP_XOXD_TOKEN") == "demo") {
+	if c.demo {
 		return &slack.AuthTestResponse{
 			URL:          "https://_.slack.com",
 			Team:         "Demo Team",
@@ -646,96 +650,120 @@ func (c *MCPSlackClient) Raw() struct {
 	}
 }
 
+// New builds the provider for the single workspace configured by the
+// SLACK_MCP_* token environment variables. Any failure stops the process.
 func New(transport string, logger *zap.Logger) *ApiProvider {
-	var (
-		authProvider auth.ValueAuth
-		err          error
-	)
+	tokens := TokensFromEnv()
+	if !tokens.hasCredentials() {
+		logger.Fatal("Authentication required: Either SLACK_MCP_XOXP_TOKEN, SLACK_MCP_XOXB_TOKEN, or both SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN must be provided")
+	}
+	ap, err := NewFromTokens(transport, tokens, Options{AllowDemo: true}, logger)
+	if err != nil {
+		logger.Fatal("Failed to create Slack provider", zap.Error(err))
+	}
+	return ap
+}
 
-	// Read all environment variables
-	xoxpToken := os.Getenv("SLACK_MCP_XOXP_TOKEN")
-	xoxbToken := os.Getenv("SLACK_MCP_XOXB_TOKEN")
-	xoxcToken := os.Getenv("SLACK_MCP_XOXC_TOKEN")
-	xoxdToken := os.Getenv("SLACK_MCP_XOXD_TOKEN")
+// Options tunes NewFromTokens.
+type Options struct {
+	// AllowDemo accepts the placeholder "demo" tokens, which skip every Slack
+	// call. Only the single-workspace environment path sets it.
+	AllowDemo bool
+	// IgnoreCachePathEnv ignores SLACK_MCP_USERS_CACHE and
+	// SLACK_MCP_CHANNELS_CACHE: one path cannot serve several workspaces.
+	IgnoreCachePathEnv bool
+}
 
-	// Warn if both user and bot tokens are set
-	if xoxpToken != "" && xoxbToken != "" {
+// NewFromTokens builds the provider for one workspace from the given tokens,
+// with the same rules and priority as the SLACK_MCP_*_TOKEN env vars: xoxp,
+// then xoxb, then xoxc together with xoxd. It authenticates against Slack and
+// returns an error (never exits the process) when that fails.
+func NewFromTokens(transport string, tokens Tokens, opts Options, logger *zap.Logger) (*ApiProvider, error) {
+	if tokens.Xoxp != "" && tokens.Xoxb != "" {
 		logger.Warn(
-			"Both SLACK_MCP_XOXP_TOKEN and SLACK_MCP_XOXB_TOKEN are set. "+
+			"Both a user token (xoxp) and a bot token (xoxb) are set. "+
 				"Using User token (xoxp) for full features. "+
 				"Bot token will be ignored.",
 			zap.String("context", "console"),
 		)
 	}
 
-	// Priority 1: XOXP token (User OAuth)
-	if xoxpToken != "" {
-		authProvider, err = auth.NewValueAuth(xoxpToken, "")
+	var (
+		authProvider auth.ValueAuth
+		err          error
+	)
+
+	switch {
+	case tokens.Xoxp != "":
+		authProvider, err = auth.NewValueAuth(tokens.Xoxp, "")
 		if err != nil {
-			logger.Fatal("Failed to create auth provider with XOXP token", zap.Error(err))
+			return nil, fmt.Errorf("failed to create auth provider with XOXP token: %w", err)
 		}
-
-		return newWithXOXP(transport, authProvider, logger)
-	}
-
-	// Priority 2: XOXB token (Bot)
-	if xoxbToken != "" {
-		authProvider, err = auth.NewValueAuth(xoxbToken, "")
+	case tokens.Xoxb != "":
+		authProvider, err = auth.NewValueAuth(tokens.Xoxb, "")
 		if err != nil {
-			logger.Fatal("Failed to create auth provider with XOXB token", zap.Error(err))
+			return nil, fmt.Errorf("failed to create auth provider with XOXB token: %w", err)
 		}
 
 		logger.Info("Using Bot token authentication",
 			zap.String("context", "console"),
 			zap.String("token_type", "xoxb"),
 		)
+	default:
+		if tokens.Xoxc == "" || tokens.Xoxd == "" {
+			return nil, errNoCredentials
+		}
 
-		return newWithXOXB(transport, authProvider, logger)
+		authProvider, err = auth.NewValueAuth(tokens.Xoxc, tokens.Xoxd)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create auth provider with XOXC/XOXD tokens: %w", err)
+		}
 	}
 
-	// Priority 3: XOXC/XOXD tokens (session-based)
-	if xoxcToken == "" || xoxdToken == "" {
-		logger.Fatal("Authentication required: Either SLACK_MCP_XOXP_TOKEN, SLACK_MCP_XOXB_TOKEN, or both SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN must be provided")
-	}
-
-	authProvider, err = auth.NewValueAuth(xoxcToken, xoxdToken)
-	if err != nil {
-		logger.Fatal("Failed to create auth provider with XOXC/XOXD tokens", zap.Error(err))
-	}
-
-	return newWithXOXC(transport, authProvider, logger)
+	return newWithAuth(transport, authProvider, opts, tokens.IsDemo() && opts.AllowDemo, logger)
 }
 
-func newWithXOXP(transport string, authProvider auth.ValueAuth, logger *zap.Logger) *ApiProvider {
-	var (
-		client *MCPSlackClient
-		err    error
-	)
+func newWithAuth(transport string, authProvider auth.ValueAuth, opts Options, demo bool, logger *zap.Logger) (*ApiProvider, error) {
+	var client *MCPSlackClient
 
-	teamID, err := validateAuthAndGetTeamID(authProvider, logger)
+	teamID, err := validateAuthAndGetTeamID(authProvider, demo, logger)
 	if err != nil {
-		logger.Fatal("Authentication failed - check your Slack tokens", zap.Error(err))
+		return nil, fmt.Errorf("authentication failed - check your Slack tokens: %w", err)
 	}
 
-	usersCache := os.Getenv("SLACK_MCP_USERS_CACHE")
+	usersCache, channelsCache := "", ""
+	if !opts.IgnoreCachePathEnv {
+		usersCache = os.Getenv("SLACK_MCP_USERS_CACHE")
+		channelsCache = os.Getenv("SLACK_MCP_CHANNELS_CACHE")
+	}
 	if usersCache == "" {
 		usersCache = getCachePathWithTeamID(teamID, "users_cache.json")
 	}
-
-	channelsCache := os.Getenv("SLACK_MCP_CHANNELS_CACHE")
 	if channelsCache == "" {
 		channelsCache = getCachePathWithTeamID(teamID, "channels_cache_v2.json")
 	}
 
-	if os.Getenv("SLACK_MCP_XOXP_TOKEN") == "demo" || (os.Getenv("SLACK_MCP_XOXC_TOKEN") == "demo" && os.Getenv("SLACK_MCP_XOXD_TOKEN") == "demo") {
+	if demo {
 		logger.Info("Demo credentials are set, skip.")
+		client = &MCPSlackClient{demo: true}
 	} else {
 		client, err = NewMCPSlackClient(authProvider, logger)
 		if err != nil {
-			logger.Fatal("Failed to create MCP Slack client", zap.Error(err))
+			return nil, fmt.Errorf("failed to create MCP Slack client: %w", err)
 		}
 	}
 
+	return newProvider(transport, client, usersCache, channelsCache, logger), nil
+}
+
+// NewWithClient builds a provider around an existing Slack client, with empty
+// caches that are never written to disk. It exists for tests of code that
+// needs a provider without a real Slack connection.
+func NewWithClient(transport string, client SlackAPI, logger *zap.Logger) *ApiProvider {
+	return newProvider(transport, client, "", "", logger)
+}
+
+func newProvider(transport string, client SlackAPI, usersCachePath, channelsCachePath string, logger *zap.Logger) *ApiProvider {
 	ap := &ApiProvider{
 		transport: transport,
 		client:    client,
@@ -745,68 +773,8 @@ func newWithXOXP(transport string, authProvider auth.ValueAuth, logger *zap.Logg
 		cacheTTL:           getCacheTTL(),
 		minRefreshInterval: getMinRefreshInterval(),
 
-		usersCachePath:    usersCache,
-		channelsCachePath: channelsCache,
-	}
-	// Initialize with empty snapshots
-	ap.usersSnapshot.Store(&UsersCache{
-		Users:    make(map[string]slack.User),
-		UsersInv: make(map[string]string),
-	})
-	ap.channelsSnapshot.Store(&ChannelsCache{
-		Channels:    make(map[string]Channel),
-		ChannelsInv: make(map[string]string),
-	})
-	return ap
-}
-
-func newWithXOXB(transport string, authProvider auth.ValueAuth, logger *zap.Logger) *ApiProvider {
-	// Bot tokens do not support demo mode, but otherwise share the same
-	// initialization logic as user OAuth tokens.
-	return newWithXOXP(transport, authProvider, logger)
-}
-
-func newWithXOXC(transport string, authProvider auth.ValueAuth, logger *zap.Logger) *ApiProvider {
-	var (
-		client *MCPSlackClient
-		err    error
-	)
-
-	teamID, err := validateAuthAndGetTeamID(authProvider, logger)
-	if err != nil {
-		logger.Fatal("Authentication failed - check your Slack tokens", zap.Error(err))
-	}
-
-	usersCache := os.Getenv("SLACK_MCP_USERS_CACHE")
-	if usersCache == "" {
-		usersCache = getCachePathWithTeamID(teamID, "users_cache.json")
-	}
-
-	channelsCache := os.Getenv("SLACK_MCP_CHANNELS_CACHE")
-	if channelsCache == "" {
-		channelsCache = getCachePathWithTeamID(teamID, "channels_cache_v2.json")
-	}
-
-	if os.Getenv("SLACK_MCP_XOXP_TOKEN") == "demo" || (os.Getenv("SLACK_MCP_XOXC_TOKEN") == "demo" && os.Getenv("SLACK_MCP_XOXD_TOKEN") == "demo") {
-		logger.Info("Demo credentials are set, skip.")
-	} else {
-		client, err = NewMCPSlackClient(authProvider, logger)
-		if err != nil {
-			logger.Fatal("Failed to create MCP Slack client", zap.Error(err))
-		}
-	}
-
-	ap := &ApiProvider{
-		transport: transport,
-		client:    client,
-		logger:    logger,
-
-		rateLimiter:        limiter.Tier2.Limiter(),
-		cacheTTL:           getCacheTTL(),
-		minRefreshInterval: getMinRefreshInterval(),
-
-		usersCachePath:    usersCache,
-		channelsCachePath: channelsCache,
+		usersCachePath:    usersCachePath,
+		channelsCachePath: channelsCachePath,
 	}
 	// Initialize with empty snapshots
 	ap.usersSnapshot.Store(&UsersCache{

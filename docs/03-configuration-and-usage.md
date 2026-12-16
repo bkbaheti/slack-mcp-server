@@ -260,6 +260,7 @@ docker-compose up -d
 | `SLACK_MCP_XOXC_TOKEN`            | Yes*      | `nil`                     | Slack browser token (`xoxc-...`)                                                                                                                                                                                                                                                          |
 | `SLACK_MCP_XOXD_TOKEN`            | Yes*      | `nil`                     | Slack browser cookie `d` (`xoxd-...`)                                                                                                                                                                                                                                                     |
 | `SLACK_MCP_XOXP_TOKEN`            | Yes*      | `nil`                     | User OAuth token (`xoxp-...`) — alternative to xoxc/xoxd                                                                                                                                                                                                                                  |
+| `SLACK_MCP_WORKSPACES_FILE`       | No        | `nil`                     | Path to a JSON file that lists several workspaces, to serve them all from one process. The file must be mode `0600` or `0400`. See [Many workspaces from one server](#many-workspaces-from-one-server). When set, the `SLACK_MCP_*_TOKEN` variables, `SLACK_MCP_USERS_CACHE` and `SLACK_MCP_CHANNELS_CACHE` are not used for the workspaces. |
 | `SLACK_MCP_PORT`                  | No        | `13080`                   | Port for the MCP server to listen on                                                                                                                                                                                                                                                      |
 | `SLACK_MCP_HOST`                  | No        | `127.0.0.1`               | Host for the MCP server to listen on                                                                                                                                                                                                                                                      |
 | `SLACK_MCP_API_KEY`           | No        | `nil`                     | Bearer token for SSE and HTTP transports; when set, every HTTP request (including tools/list) needs `Authorization: Bearer <key>` or gets 401                                                                                                                                                                                                                                                            |
@@ -278,6 +279,72 @@ docker-compose up -d
 | `SLACK_MCP_MIN_REFRESH_INTERVAL`  | No        | `30s`                     | Minimum interval between forced cache refreshes. Prevents API abuse from repeated force-refresh requests. Supports duration format (`30s`, `1m`) or seconds (`60`). Set to `0` to disable rate limiting.                                                                                  |
 | `SLACK_MCP_LOG_LEVEL`             | No        | `info`                    | Log-level for stdout or stderr. Valid values are: `debug`, `info`, `warn`, `error`, `panic` and `fatal`                                                                                                                                                                                   |
 | `SLACK_MCP_ENABLED_TOOLS`         | No        | `nil`                     | Comma-separated list of tools to register. If empty, all read-only tools and usergroups tools are registered; write tools (`conversations_add_message`, `reactions_add`, `reactions_remove`, `attachment_get_data`) require their specific env var to be set OR must be explicitly listed here. When a write tool is listed here, it's enabled without channel restrictions. Available tools: `conversations_history`, `conversations_replies`, `conversations_add_message`, `reactions_add`, `reactions_remove`, `attachment_get_data`, `conversations_search_messages`, `conversations_join`, `conversations_leave`, `conversations_unreads`, `conversations_mark`, `channels_list`, `channels_me`, `usergroups_list`, `usergroups_me`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `users_search`. |
+
+### Many workspaces from one server
+
+By default the server talks to one Slack workspace, taken from the `SLACK_MCP_*_TOKEN` environment variables. To serve several workspaces from one process, set `SLACK_MCP_WORKSPACES_FILE` to a JSON file:
+
+```json
+{
+  "default_workspace": "pro",
+  "workspaces": [
+    { "name": "hw",  "xoxc_token": "xoxc-...", "xoxd_token": "xoxd-..." },
+    { "name": "pro", "xoxp_token": "xoxp-..." }
+  ]
+}
+```
+
+- `name` is required and unique. It must match `^[a-z0-9][a-z0-9_-]{0,31}$`.
+- The token fields are `xoxp_token`, `xoxb_token`, `xoxc_token` and `xoxd_token`, with the same rules and priority as the matching `SLACK_MCP_*_TOKEN` variables (`xoxp`, then `xoxb`, then `xoxc` together with `xoxd`).
+- `default_workspace` is optional and must name a configured workspace. It is used only by read tools (see below).
+- The file holds secrets. The server refuses to start if group or others can read or write it; run `chmod 600 <path>`.
+- A bad config (invalid JSON, bad or duplicate names, unknown default, a workspace without usable tokens, no workspaces, wrong file mode) stops startup.
+- `SLACK_MCP_USERS_CACHE` and `SLACK_MCP_CHANNELS_CACHE` are ignored in this mode (the server logs a warning). Each workspace caches under its own team ID.
+- Without `SLACK_MCP_WORKSPACES_FILE` nothing changes: tool schemas are the same and there is no `workspace` argument.
+- Policy variables (`SLACK_MCP_ADD_MESSAGE_TOOL`, `SLACK_MCP_REACTION_TOOL`, `SLACK_MCP_ENABLED_TOOLS` and the others) stay global. Channel IDs are unique across workspaces, so one allow-list can name channels from any workspace.
+
+#### The `workspace` argument
+
+Every tool is listed once and gets an optional string argument `workspace`, an enum of the configured names. Its description lists each name with the Slack team name (for example `hw = HouseWorks, pro = Procedure`). `workspaces_list` takes no arguments and has no `workspace` argument.
+
+#### How the workspace is chosen
+
+For each call the server decides in this order:
+
+1. `workspace` given: that workspace. An unknown name is an error that lists the valid names.
+2. The tool has a `channel_id` argument:
+   - A channel ID (starts with `C`, `D` or `G`) is looked up in every workspace's channel cache. If exactly one workspace has it, that one is used.
+   - A name (`#general`, `@user`) is looked up by name in every workspace. Exactly one match is used.
+   - More than one match is an error: `channel X exists in hw and pro; pass workspace`.
+   - For read tools, a workspace whose cache is not ready counts as no match; the lookup never waits. Write tools are refused while any workspace is not ready (see below).
+3. Read tools only: `default_workspace`, if set.
+4. Otherwise an error: `pass workspace (one of: hw, pro)`.
+
+Write tools never use `default_workspace`. They need an explicit `workspace` or a channel that exists in exactly one workspace. Two more safety rules apply to write tools:
+
+- A write is placed from the channel only when every configured workspace is ready. If one is still loading its caches, or is in error, the call fails with `workspace hw is not ready (starting); pass workspace explicitly`, because that workspace could hold the same channel name or ID. Read tools keep inferring from the ready workspaces.
+- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The write tools are `conversations_add_message`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
+
+Search tools and unread tracking are not available for bot tokens, and saved items need `xoxc`/`xoxd` tokens. In multi-workspace mode such a tool is listed if at least one configured workspace can use it (decided from the token types in the file, not from which workspaces have started); a call routed to a workspace that cannot returns a clear error. The set of tools and the `workspace` enum never change while the server runs. The team names in the `workspace` description are those known when the server starts.
+
+#### `workspaces_list`
+
+Registered only in multi-workspace mode, and always, even when `SLACK_MCP_ENABLED_TOOLS` or `--enabled-tools` is set (naming it there is ignored; in single-workspace mode it is ignored with a warning). Returns CSV with the columns `name, team, team_id, user, user_id, default, status`. `status` is `ready`, `starting` (caches still loading) or `error: <message>`.
+
+#### When one workspace fails
+
+One workspace failing does not stop the others, and the HTTP and SSE servers never wait for workspaces to start.
+
+- Only a known permanent auth or account error from Slack (`invalid_auth`, `not_authed`, `token_revoked`, `token_expired`, `account_inactive`, `no_permission`, `missing_scope`, `not_allowed_token_type`, `team_access_not_granted`, `user_removed_from_team`, `team_disabled`, `ekm_access_denied`, `invalid_cookie`) or a configuration error is final. The workspace is marked `error: <reason>` and is not retried; fix the token and restart.
+- Everything else is retried in the background with exponential backoff, starting at 2 seconds and capped at 5 minutes, until it works: network or DNS failures, timeouts, HTTP 5xx, rate limits, unknown Slack error codes and responses that cannot be parsed. This covers a service that starts at login before the network is up. While it retries, the status is `error: <reason> (retrying in the background)`. When a retry works, the workspace is used without a restart.
+- A failed cache warm-up is retried the same way, unless the error is a permanent auth error: then it is final, with status `error: cache warm-up failed: <reason>` and no retry text. A workspace that is dropped as a duplicate team stops warming up. Until it works the status is `error: cache warm-up failed: <reason> (retrying in the background)`, and calls to that workspace fail with the same text. A later success clears it.
+- If two entries authenticate to the same Slack team, the later one in the file is marked `error: duplicate of <name> (same team)`.
+- Calls routed to a workspace that is not usable return `workspace hw is unavailable: <reason>`.
+- With the `stdio` transport the server waits until every workspace is ready or has failed at least once, so a workspace that keeps retrying does not block it.
+
+#### Resources
+
+In multi-workspace mode the resources are registered once per configured workspace, using the configured name in the URI: `slack://hw/channels`, `slack://hw/users`, `slack://pro/channels`, `slack://pro/users`. In single-workspace mode the URI uses the Slack subdomain, as before.
 
 ### Tool Registration and Permissions
 

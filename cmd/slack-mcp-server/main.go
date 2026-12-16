@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 	"github.com/korotovsky/slack-mcp-server/pkg/server"
@@ -62,6 +61,8 @@ func main() {
 		)
 	}
 
+	enabledTools = dropWorkspacesListTool(enabledTools, os.Getenv(provider.WorkspacesFileEnv) != "", logger)
+
 	err = server.ValidateEnabledTools(enabledTools)
 	if err != nil {
 		logger.Fatal("error in SLACK_MCP_ENABLED_TOOLS",
@@ -70,21 +71,15 @@ func main() {
 		)
 	}
 
-	p := provider.New(transport, logger)
-	s := server.NewMCPServer(p, logger, enabledTools)
-
-	if noCache {
-		p.SkipCache()
-		logger.Info("Cache loading disabled via --no-cache flag",
-			zap.String("context", "console"),
-		)
+	var (
+		s         *server.MCPServer
+		ready     func() bool // every started workspace has its caches ready
+		waitReady func()      // block until the caches are ready (stdio start)
+	)
+	if workspacesFile := os.Getenv(provider.WorkspacesFileEnv); workspacesFile != "" {
+		s, ready, waitReady = startMultiWorkspace(workspacesFile, transport, noCache, enabledTools, logger)
 	} else {
-		go func() {
-			var once sync.Once
-
-			newUsersWatcher(p, &once, logger)()
-			newChannelsWatcher(p, &once, logger)()
-		}()
+		s, ready, waitReady = startSingleWorkspace(transport, noCache, enabledTools, logger)
 	}
 
 	switch transport {
@@ -92,12 +87,7 @@ func main() {
 		// Wait for caches to be ready before accepting stdio requests.
 		// With stale-while-revalidate this exits in one tick (~100ms).
 		// On cold start (no cache), this blocks until the initial fetch completes.
-		for {
-			if ready, _ := p.IsReady(); ready {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
+		waitReady()
 		if err := s.ServeStdio(); err != nil {
 			logger.Fatal("Server error",
 				zap.String("context", "console"),
@@ -122,7 +112,7 @@ func main() {
 			zap.String("port", port),
 		)
 
-		if ready, _ := p.IsReady(); !ready {
+		if !ready() {
 			logger.Info("Slack MCP Server is still warming up caches",
 				zap.String("context", "console"),
 			)
@@ -153,7 +143,7 @@ func main() {
 			zap.String("port", port),
 		)
 
-		if ready, _ := p.IsReady(); !ready {
+		if !ready() {
 			logger.Info("Slack MCP Server is still warming up caches",
 				zap.String("context", "console"),
 			)
@@ -183,7 +173,7 @@ func newUsersWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logge
 			zap.String("context", "console"),
 		)
 
-		if os.Getenv("SLACK_MCP_XOXP_TOKEN") == "demo" || (os.Getenv("SLACK_MCP_XOXC_TOKEN") == "demo" && os.Getenv("SLACK_MCP_XOXD_TOKEN") == "demo") {
+		if provider.TokensFromEnv().IsDemo() {
 			logger.Info("Demo credentials are set, skip",
 				zap.String("context", "console"),
 			)
@@ -215,7 +205,7 @@ func newChannelsWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Lo
 			zap.String("context", "console"),
 		)
 
-		if os.Getenv("SLACK_MCP_XOXP_TOKEN") == "demo" || (os.Getenv("SLACK_MCP_XOXC_TOKEN") == "demo" && os.Getenv("SLACK_MCP_XOXD_TOKEN") == "demo") {
+		if provider.TokensFromEnv().IsDemo() {
 			logger.Info("Demo credentials are set, skip.",
 				zap.String("context", "console"),
 			)
@@ -394,4 +384,23 @@ func getConsoleLevelEncoder(useColors bool) zapcore.LevelEncoder {
 // serveHTTP listens on addr and serves handler until the server fails.
 func serveHTTP(addr string, handler http.Handler) error {
 	return (&http.Server{Addr: addr, Handler: handler}).ListenAndServe()
+}
+
+// dropWorkspacesListTool takes workspaces_list out of an enabled-tools list.
+// In multi-workspace mode the tool is always on, so naming it is harmless; in
+// single-workspace mode it does not exist, so the name is ignored with a warning.
+func dropWorkspacesListTool(enabledTools []string, multi bool, logger *zap.Logger) []string {
+	var kept []string
+	for _, tool := range enabledTools {
+		if tool != server.ToolWorkspacesList {
+			kept = append(kept, tool)
+			continue
+		}
+		if !multi {
+			logger.Warn(server.ToolWorkspacesList+" only exists in multi-workspace mode (set "+provider.WorkspacesFileEnv+"); ignoring it in the enabled tools",
+				zap.String("context", "console"),
+			)
+		}
+	}
+	return kept
 }

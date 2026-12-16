@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"net"
@@ -333,20 +334,21 @@ func detectBrowserFromUserAgent(userAgent string) utls.ClientHelloID {
 	return utls.HelloChrome_Auto
 }
 
-// ProvideHTTPClient creates an HTTP client with optional uTLS support
-func ProvideHTTPClient(cookies []*http.Cookie, logger *zap.Logger) *http.Client {
+// ErrInvalidConfig marks a configuration error that retrying cannot fix.
+var ErrInvalidConfig = errors.New("invalid configuration")
+
+// NewHTTPClient creates an HTTP client with optional uTLS support. It returns
+// an error for invalid proxy, TLS or certificate settings instead of exiting.
+func NewHTTPClient(cookies []*http.Cookie, logger *zap.Logger) (*http.Client, error) {
 	if os.Getenv("SLACK_MCP_PROXY") != "" && os.Getenv("SLACK_MCP_CUSTOM_TLS") != "" {
-		logger.Fatal("SLACK_MCP_PROXY and SLACK_MCP_CUSTOM_TLS cannot be used together",
-			zap.String("reason", "Custom TLS fingerprinting has no effect when using a proxy, as the target server sees the proxy's TLS handshake"))
+		return nil, fmt.Errorf("%w: SLACK_MCP_PROXY and SLACK_MCP_CUSTOM_TLS cannot be used together: custom TLS fingerprinting has no effect when using a proxy, as the target server sees the proxy's TLS handshake", ErrInvalidConfig)
 	}
 
 	var proxy func(*http.Request) (*url.URL, error)
 	if proxyURL := os.Getenv("SLACK_MCP_PROXY"); proxyURL != "" {
 		parsed, err := url.Parse(proxyURL)
 		if err != nil {
-			logger.Fatal("Failed to parse proxy URL",
-				zap.String("proxy_url", proxyURL),
-				zap.Error(err))
+			return nil, fmt.Errorf("%w: failed to parse SLACK_MCP_PROXY: %v", ErrInvalidConfig, err)
 		}
 		proxy = http.ProxyURL(parsed)
 	}
@@ -365,9 +367,7 @@ func ProvideHTTPClient(cookies []*http.Cookie, logger *zap.Logger) *http.Client 
 	if localCertFile := os.Getenv("SLACK_MCP_SERVER_CA"); localCertFile != "" {
 		certs, err := ioutil.ReadFile(localCertFile)
 		if err != nil {
-			logger.Fatal("Failed to read local certificate file",
-				zap.String("cert_file", localCertFile),
-				zap.Error(err))
+			return nil, fmt.Errorf("%w: failed to read local certificate file %q: %v", ErrInvalidConfig, localCertFile, err)
 		}
 		if ok := rootCAs.AppendCertsFromPEM(certs); !ok {
 			logger.Warn("No certs appended, using system certs only")
@@ -377,7 +377,7 @@ func ProvideHTTPClient(cookies []*http.Cookie, logger *zap.Logger) *http.Client 
 	insecure := false
 	if os.Getenv("SLACK_MCP_SERVER_CA_INSECURE") != "" {
 		if localCertFile := os.Getenv("SLACK_MCP_SERVER_CA"); localCertFile != "" {
-			logger.Fatal("SLACK_MCP_SERVER_CA and SLACK_MCP_SERVER_CA_INSECURE cannot be used together")
+			return nil, fmt.Errorf("%w: SLACK_MCP_SERVER_CA and SLACK_MCP_SERVER_CA_INSECURE cannot be used together", ErrInvalidConfig)
 		}
 		insecure = true
 	}
@@ -447,5 +447,5 @@ func ProvideHTTPClient(cookies []*http.Cookie, logger *zap.Logger) *http.Client 
 		Timeout:   30 * time.Second,
 	}
 
-	return client
+	return client, nil
 }

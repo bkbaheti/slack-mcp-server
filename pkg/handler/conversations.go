@@ -197,7 +197,7 @@ func (ch *ConversationsHandler) UsersResource(ctx context.Context, request mcp.R
 
 	return []mcp.ResourceContents{
 		mcp.TextResourceContents{
-			URI:      "slack://" + ws + "/users",
+			URI:      resourceURI(request, "slack://"+ws+"/users"),
 			MIMEType: "text/csv",
 			Text:     string(csvBytes),
 		},

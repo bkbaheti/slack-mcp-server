@@ -12,7 +12,6 @@ import (
 	"github.com/korotovsky/slack-mcp-server/pkg/handler"
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 	"github.com/korotovsky/slack-mcp-server/pkg/server/auth"
-	"github.com/korotovsky/slack-mcp-server/pkg/text"
 	"github.com/korotovsky/slack-mcp-server/pkg/version"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -22,6 +21,7 @@ import (
 type MCPServer struct {
 	server *server.MCPServer
 	logger *zap.Logger
+	reg    *registry
 }
 
 const (
@@ -113,7 +113,21 @@ func shouldAddTool(name string, enabledTools []string, envVarName string) bool {
 	return false
 }
 
+// NewMCPServer builds the server for a single workspace. The tool schemas are
+// exactly the ones the server always had: there is no workspace argument.
 func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledTools []string) *MCPServer {
+	return newMCPServer(provider.ServerTransport(), []Workspace{{Provider: provider}}, "", false, logger, enabledTools)
+}
+
+// NewMultiWorkspaceMCPServer builds one server for many workspaces. Each tool
+// is listed once with an optional workspace argument, and a router sends every
+// call to the right workspace. A workspace with Err set is kept in the list
+// but marked unavailable; it does not stop the others.
+func NewMultiWorkspaceMCPServer(transport string, workspaces []Workspace, defaultWorkspace string, logger *zap.Logger, enabledTools []string) *MCPServer {
+	return newMCPServer(transport, workspaces, defaultWorkspace, true, logger, enabledTools)
+}
+
+func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace string, multi bool, logger *zap.Logger, enabledTools []string) *MCPServer {
 	s := server.NewMCPServer(
 		"Slack MCP Server",
 		version.Version,
@@ -121,13 +135,20 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 		server.WithRecovery(),
 		server.WithToolHandlerMiddleware(buildErrorRecoveryMiddleware(logger)),
 		server.WithToolHandlerMiddleware(buildLoggerMiddleware(logger)),
-		server.WithToolHandlerMiddleware(auth.BuildMiddleware(provider.ServerTransport(), logger)),
+		server.WithToolHandlerMiddleware(auth.BuildMiddleware(transport, logger)),
 	)
 
-	conversationsHandler := handler.NewConversationsHandler(provider, logger)
+	reg := newRegistry(s, workspaces, defaultWorkspace, multi, logger)
+	conv, chans, ugs, saved := bindConversations, bindChannels, bindUsergroups, bindSaved
+
+	// workspaces_list is always there in multi-workspace mode: it is how a
+	// client finds out which workspaces are up.
+	if multi {
+		reg.addWorkspacesList()
+	}
 
 	if shouldAddTool(ToolConversationsHistory, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolConversationsHistory,
+		reg.add(mcp.NewTool(ToolConversationsHistory,
 			mcp.WithDescription("Get messages from the channel (or DM) by channel_id, the last row/column in the response is used as 'cursor' parameter for pagination if not empty"),
 			mcp.WithTitleAnnotation("Get Conversation History"),
 			mcp.WithReadOnlyHintAnnotation(true),
@@ -146,11 +167,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.DefaultString("1d"),
 				mcp.Description("Limit of messages to fetch in format of maximum ranges of time (e.g. 1d - 1 day, 1w - 1 week, 30d - 30 days, 90d - 90 days which is a default limit for free tier history) or number of messages (e.g. 50). Must be empty when 'cursor' is provided."),
 			),
-		), conversationsHandler.ConversationsHistoryHandler)
+		), conv((*handler.ConversationsHandler).ConversationsHistoryHandler))
 	}
 
 	if shouldAddTool(ToolConversationsReplies, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolConversationsReplies,
+		reg.add(mcp.NewTool(ToolConversationsReplies,
 			mcp.WithDescription("Get a thread of messages posted to a conversation by channelID and thread_ts, the last row/column in the response is used as 'cursor' parameter for pagination if not empty"),
 			mcp.WithTitleAnnotation("Get Thread Replies"),
 			mcp.WithReadOnlyHintAnnotation(true),
@@ -173,11 +194,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.DefaultString("1d"),
 				mcp.Description("Limit of messages to fetch in format of maximum ranges of time (e.g. 1d - 1 day, 30d - 30 days, 90d - 90 days which is a default limit for free tier history) or number of messages (e.g. 50). Must be empty when 'cursor' is provided."),
 			),
-		), conversationsHandler.ConversationsRepliesHandler)
+		), conv((*handler.ConversationsHandler).ConversationsRepliesHandler))
 	}
 
 	if shouldAddTool(ToolConversationsAddMessage, enabledTools, "SLACK_MCP_ADD_MESSAGE_TOOL") {
-		s.AddTool(mcp.NewTool(ToolConversationsAddMessage,
+		reg.add(mcp.NewTool(ToolConversationsAddMessage,
 			mcp.WithDescription("Add a message to a public channel, private channel, or direct message (DM, or IM) conversation by channel_id and thread_ts."),
 			mcp.WithTitleAnnotation("Send Message"),
 			mcp.WithDestructiveHintAnnotation(true),
@@ -202,11 +223,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.DefaultBool(false),
 				mcp.Description("Only with thread_ts: also post the thread reply to the channel (Slack's 'Also send to channel'). Use sparingly, it notifies the whole channel. Setting it to true without thread_ts is an error. Default false."),
 			),
-		), conversationsHandler.ConversationsAddMessageHandler)
+		), conv((*handler.ConversationsHandler).ConversationsAddMessageHandler))
 	}
 
 	if shouldAddTool(ToolReactionsAdd, enabledTools, "SLACK_MCP_REACTION_TOOL") {
-		s.AddTool(mcp.NewTool(ToolReactionsAdd,
+		reg.add(mcp.NewTool(ToolReactionsAdd,
 			mcp.WithDescription("Add an emoji reaction to a message in a public channel, private channel, or direct message (DM, or IM) conversation."),
 			mcp.WithDestructiveHintAnnotation(true),
 			mcp.WithString("channel_id",
@@ -221,11 +242,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Required(),
 				mcp.Description("The name of the emoji to add as a reaction (without colons). Example: 'thumbsup', 'heart', 'rocket'."),
 			),
-		), conversationsHandler.ReactionsAddHandler)
+		), conv((*handler.ConversationsHandler).ReactionsAddHandler))
 	}
 
 	if shouldAddTool(ToolReactionsRemove, enabledTools, "SLACK_MCP_REACTION_TOOL") {
-		s.AddTool(mcp.NewTool(ToolReactionsRemove,
+		reg.add(mcp.NewTool(ToolReactionsRemove,
 			mcp.WithDescription("Remove an emoji reaction from a message in a public channel, private channel, or direct message (DM, or IM) conversation."),
 			mcp.WithDestructiveHintAnnotation(true),
 			mcp.WithString("channel_id",
@@ -240,11 +261,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Required(),
 				mcp.Description("The name of the emoji to remove as a reaction (without colons). Example: 'thumbsup', 'heart', 'rocket'."),
 			),
-		), conversationsHandler.ReactionsRemoveHandler)
+		), conv((*handler.ConversationsHandler).ReactionsRemoveHandler))
 	}
 
 	if shouldAddTool(ToolAttachmentGetData, enabledTools, "SLACK_MCP_ATTACHMENT_TOOL") {
-		s.AddTool(mcp.NewTool(ToolAttachmentGetData,
+		reg.add(mcp.NewTool(ToolAttachmentGetData,
 			mcp.WithDescription("Download an attachment's content by file ID. Returns file metadata and content (text files as-is, binary files as base64). Maximum file size is 5MB."),
 			mcp.WithTitleAnnotation("Get Attachment Data"),
 			mcp.WithReadOnlyHintAnnotation(true),
@@ -252,7 +273,7 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Required(),
 				mcp.Description("The ID of the attachment to download, in format Fxxxxxxxxxx. Attachment IDs (with filenames) can be found in the AttachmentIDs field of message metadata when FileCount > 0."),
 			),
-		), conversationsHandler.FilesGetHandler)
+		), conv((*handler.ConversationsHandler).FilesGetHandler))
 	}
 
 	conversationsSearchTool := mcp.NewTool(ToolConversationsSearchMessages,
@@ -299,12 +320,12 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 		),
 	)
 	// Only register search tool for non-bot tokens (bot tokens cannot use search.messages API)
-	if !provider.IsBotToken() && shouldAddTool(ToolConversationsSearchMessages, enabledTools, "") {
-		s.AddTool(conversationsSearchTool, conversationsHandler.ConversationsSearchHandler)
+	if shouldAddTool(ToolConversationsSearchMessages, enabledTools, "") {
+		reg.add(conversationsSearchTool, conv((*handler.ConversationsHandler).ConversationsSearchHandler), requireUserToken)
 	}
 
 	if shouldAddTool(ToolUsersSearch, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolUsersSearch,
+		reg.add(mcp.NewTool(ToolUsersSearch,
 			mcp.WithDescription("Search for users by name, email, display name, or Slack user ID. If a Slack user ID is provided (e.g. U07VCEPP4N5), the user is looked up directly. Returns user details and DM channel ID if available."),
 			mcp.WithTitleAnnotation("Search Users"),
 			mcp.WithReadOnlyHintAnnotation(true),
@@ -316,13 +337,13 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.DefaultNumber(10),
 				mcp.Description("Maximum number of results to return (1-100). Default is 10."),
 			),
-		), conversationsHandler.UsersSearchHandler)
+		), conv((*handler.ConversationsHandler).UsersSearchHandler))
 	}
 
 	// Register unreads tool - gets all unread messages across channels efficiently.
 	// Bot tokens (xoxb) don't support unread tracking, so exclude them (same pattern as search tool).
-	if !provider.IsBotToken() && shouldAddTool(ToolConversationsUnreads, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolConversationsUnreads,
+	if shouldAddTool(ToolConversationsUnreads, enabledTools, "") {
+		reg.add(mcp.NewTool(ToolConversationsUnreads,
 			mcp.WithDescription("Get unread messages across all channels. With browser session tokens (xoxc/xoxd), uses a single API call for complete results. With OAuth user tokens (xoxp), scans a subset of channels per type (limited by max_channels) — results may be partial on large workspaces. Results are prioritized: DMs > group DMs > partner channels > internal channels."),
 			mcp.WithTitleAnnotation("Get Unread Messages"),
 			mcp.WithReadOnlyHintAnnotation(true),
@@ -350,12 +371,12 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Description("If true, includes muted channels in results. Default is false (muted channels are excluded, matching Slack app behavior)."),
 				mcp.DefaultBool(false),
 			),
-		), conversationsHandler.ConversationsUnreadsHandler)
+		), conv((*handler.ConversationsHandler).ConversationsUnreadsHandler), requireUserToken)
 	}
 
 	// Register mark tool - marks a channel as read
 	if shouldAddTool(ToolConversationsMark, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolConversationsMark,
+		reg.add(mcp.NewTool(ToolConversationsMark,
 			mcp.WithDescription("Mark a channel or DM as read. If no timestamp is provided, marks all messages as read."),
 			mcp.WithTitleAnnotation("Mark as Read"),
 			mcp.WithDestructiveHintAnnotation(false),
@@ -366,11 +387,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 			mcp.WithString("ts",
 				mcp.Description("Timestamp of the message to mark as read up to. If not provided, marks all messages as read."),
 			),
-		), conversationsHandler.ConversationsMarkHandler)
+		), conv((*handler.ConversationsHandler).ConversationsMarkHandler))
 	}
 
 	if shouldAddTool(ToolConversationsLeave, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolConversationsLeave,
+		reg.add(mcp.NewTool(ToolConversationsLeave,
 			mcp.WithDescription("Leave a channel, group conversation, or DM. Cannot leave the #general channel."),
 			mcp.WithTitleAnnotation("Leave Channel"),
 			mcp.WithDestructiveHintAnnotation(true),
@@ -378,11 +399,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Required(),
 				mcp.Description("ID of the channel in format Cxxxxxxxxxx or its name starting with #... or @... (e.g., #general, @username)."),
 			),
-		), conversationsHandler.ConversationsLeaveHandler)
+		), conv((*handler.ConversationsHandler).ConversationsLeaveHandler))
 	}
 
 	if shouldAddTool(ToolConversationsJoin, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolConversationsJoin,
+		reg.add(mcp.NewTool(ToolConversationsJoin,
 			mcp.WithDescription("Join a public channel. Use channels_list or channels_me to find channel IDs."),
 			mcp.WithTitleAnnotation("Join Channel"),
 			mcp.WithIdempotentHintAnnotation(true),
@@ -390,13 +411,10 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Required(),
 				mcp.Description("ID of the channel in format Cxxxxxxxxxx or its name starting with #... (e.g., #general)."),
 			),
-		), conversationsHandler.ConversationsJoinHandler)
+		), conv((*handler.ConversationsHandler).ConversationsJoinHandler))
 	}
-	channelsHandler := handler.NewChannelsHandler(provider, logger)
-	usergroupsHandler := handler.NewUsergroupsHandler(provider, logger)
-
 	if shouldAddTool(ToolChannelsList, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolChannelsList,
+		reg.add(mcp.NewTool(ToolChannelsList,
 			mcp.WithDescription("Get list of channels"),
 			mcp.WithTitleAnnotation("List Channels"),
 			mcp.WithReadOnlyHintAnnotation(true),
@@ -421,11 +439,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.DefaultString("name"),
 				mcp.Description("Comma-separated list of fields to match the query against. Allowed values: 'name', 'topic', 'purpose'. Example: 'name,topic,purpose' to search all fields. Default is 'name'."),
 			),
-		), channelsHandler.ChannelsHandler)
+		), chans((*handler.ChannelsHandler).ChannelsHandler))
 	}
 
 	if shouldAddTool(ToolChannelsMe, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolChannelsMe,
+		reg.add(mcp.NewTool(ToolChannelsMe,
 			mcp.WithDescription("List channels you are a member of. Unlike channels_list which returns all workspace channels, this returns only channels you have joined. Useful on large workspaces where channels_list returns thousands of results."),
 			mcp.WithTitleAnnotation("My Channels"),
 			mcp.WithReadOnlyHintAnnotation(true),
@@ -439,12 +457,12 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 			mcp.WithString("cursor",
 				mcp.Description("Cursor for pagination."),
 			),
-		), channelsHandler.ChannelsMeHandler)
+		), chans((*handler.ChannelsHandler).ChannelsMeHandler))
 	}
 
 	// User groups tools
 	if shouldAddTool(ToolUsergroupsList, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolUsergroupsList,
+		reg.add(mcp.NewTool(ToolUsergroupsList,
 			mcp.WithDescription("List all user groups (subteams) in the Slack workspace. User groups are mention groups like @engineering or @design that notify all members. Use this to discover available groups, check group membership counts, or find a group's ID before joining/updating it. Returns CSV with columns: id, name, handle, description, user_count, is_external."),
 			mcp.WithTitleAnnotation("List User Groups"),
 			mcp.WithReadOnlyHintAnnotation(true),
@@ -460,11 +478,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Description("Include disabled/archived groups. Default is false."),
 				mcp.DefaultBool(false),
 			),
-		), usergroupsHandler.UsergroupsListHandler)
+		), ugs((*handler.UsergroupsHandler).UsergroupsListHandler))
 	}
 
 	if shouldAddTool(ToolUsergroupsMe, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolUsergroupsMe,
+		reg.add(mcp.NewTool(ToolUsergroupsMe,
 			mcp.WithDescription("Manage your own user group membership. Use action='list' to see which groups you belong to. Use action='join' with a usergroup_id to add yourself to a group (e.g., to receive @mentions). Use action='leave' with a usergroup_id to remove yourself. This is the easiest way to join/leave groups without needing to know the full member list."),
 			mcp.WithTitleAnnotation("My User Groups"),
 			mcp.WithString("action",
@@ -474,11 +492,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 			mcp.WithString("usergroup_id",
 				mcp.Description("ID of the user group (starts with 'S', e.g., 'S0123456789'). Required for 'join' and 'leave' actions. Get IDs from usergroups_list."),
 			),
-		), usergroupsHandler.UsergroupsMeHandler)
+		), ugs((*handler.UsergroupsHandler).UsergroupsMeHandler))
 	}
 
 	if shouldAddTool(ToolUsergroupsCreate, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolUsergroupsCreate,
+		reg.add(mcp.NewTool(ToolUsergroupsCreate,
 			mcp.WithDescription("Create a new user group (mention group) in the Slack workspace. After creation, use usergroups_users_update to add members, or users can join themselves with usergroups_me. The handle becomes the @mention (e.g., handle='engineering' creates @engineering)."),
 			mcp.WithTitleAnnotation("Create User Group"),
 			mcp.WithDestructiveHintAnnotation(true),
@@ -495,11 +513,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 			mcp.WithString("channels",
 				mcp.Description("Comma-separated channel IDs where this group is commonly mentioned. Members get suggestions to join these channels."),
 			),
-		), usergroupsHandler.UsergroupsCreateHandler)
+		), ugs((*handler.UsergroupsHandler).UsergroupsCreateHandler))
 	}
 
 	if shouldAddTool(ToolUsergroupsUpdate, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolUsergroupsUpdate,
+		reg.add(mcp.NewTool(ToolUsergroupsUpdate,
 			mcp.WithDescription("Update a user group's metadata: name, handle (@mention), description, or default channels. Does NOT change members - use usergroups_users_update for that. At least one field must be provided."),
 			mcp.WithTitleAnnotation("Update User Group"),
 			mcp.WithDestructiveHintAnnotation(true),
@@ -519,11 +537,11 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 			mcp.WithString("channels",
 				mcp.Description("New default channel IDs (comma-separated). Replaces existing default channels."),
 			),
-		), usergroupsHandler.UsergroupsUpdateHandler)
+		), ugs((*handler.UsergroupsHandler).UsergroupsUpdateHandler))
 	}
 
 	if shouldAddTool(ToolUsergroupsUsersUpdate, enabledTools, "") {
-		s.AddTool(mcp.NewTool(ToolUsergroupsUsersUpdate,
+		reg.add(mcp.NewTool(ToolUsergroupsUsersUpdate,
 			mcp.WithDescription("Replace all members of a user group with a new list. WARNING: This completely replaces the member list - any user not in the 'users' parameter will be removed. To add/remove just yourself, use usergroups_me instead. To add a single user without removing others, first get current members from usergroups_list with include_users=true, then call this with the combined list."),
 			mcp.WithTitleAnnotation("Update User Group Members"),
 			mcp.WithDestructiveHintAnnotation(true),
@@ -535,14 +553,13 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Required(),
 				mcp.Description("Comma-separated user IDs that will become the COMPLETE member list (e.g., 'U0123456789,U9876543210'). All current members not in this list will be removed."),
 			),
-		), usergroupsHandler.UsergroupsUsersUpdateHandler)
+		), ugs((*handler.UsergroupsHandler).UsergroupsUsersUpdateHandler))
 	}
 
 	// Register saved items tools — "Save for Later" panel management.
 	// Requires browser session tokens (xoxc/xoxd); not available for bot or OAuth tokens.
-	if !provider.IsBotToken() && !provider.IsOAuth() && shouldAddTool(ToolSavedList, enabledTools, "") {
-		savedHandler := handler.NewSavedHandler(provider, logger, conversationsHandler)
-		s.AddTool(mcp.NewTool(ToolSavedList,
+	if shouldAddTool(ToolSavedList, enabledTools, "") {
+		reg.add(mcp.NewTool(ToolSavedList,
 			mcp.WithDescription("List saved items from Slack's 'Save for Later' panel. Returns items the user has saved, with optional message content. Replaces the deprecated stars.list API. Requires browser session tokens (xoxc/xoxd)."),
 			mcp.WithTitleAnnotation("List Saved Items"),
 			mcp.WithReadOnlyHintAnnotation(true),
@@ -562,10 +579,10 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.Description("Max messages to fetch per saved item (for thread replies). Default is 5."),
 				mcp.DefaultNumber(5),
 			),
-		), savedHandler.SavedListHandler)
+		), saved((*handler.SavedHandler).SavedListHandler), requireBrowserToken)
 
 		if shouldAddTool(ToolSavedUpdate, enabledTools, "") {
-			s.AddTool(mcp.NewTool(ToolSavedUpdate,
+			reg.add(mcp.NewTool(ToolSavedUpdate,
 				mcp.WithDescription("Update a saved item: mark as completed, set a due date, or both. Use item_id and ts values from saved_list output. Replaces the deprecated stars.add/stars.remove APIs."),
 				mcp.WithTitleAnnotation("Update Saved Item"),
 				mcp.WithDestructiveHintAnnotation(true),
@@ -583,64 +600,72 @@ func NewMCPServer(provider *provider.ApiProvider, logger *zap.Logger, enabledToo
 				mcp.WithNumber("date_due",
 					mcp.Description("Unix timestamp for due date/reminder. Set to 0 to clear."),
 				),
-			), savedHandler.SavedUpdateHandler)
+			), saved((*handler.SavedHandler).SavedUpdateHandler), requireBrowserToken)
 		}
 
 		if shouldAddTool(ToolSavedClearCompleted, enabledTools, "") {
-			s.AddTool(mcp.NewTool(ToolSavedClearCompleted,
+			reg.add(mcp.NewTool(ToolSavedClearCompleted,
 				mcp.WithDescription("Clear all completed saved items from the 'Save for Later' panel. This is a bulk operation that removes all items with state='completed'."),
 				mcp.WithTitleAnnotation("Clear Completed Saved Items"),
 				mcp.WithDestructiveHintAnnotation(true),
-			), savedHandler.SavedClearCompletedHandler)
+			), saved((*handler.SavedHandler).SavedClearCompletedHandler), requireBrowserToken)
 		}
 	}
 
-	logger.Info("Authenticating with Slack API...",
-		zap.String("context", "console"),
-	)
-	ar, err := provider.Slack().AuthTest()
-	if err != nil {
-		logger.Fatal("Failed to authenticate with Slack",
-			zap.String("context", "console"),
-			zap.Error(err),
-		)
-	}
-
-	logger.Info("Successfully authenticated with Slack",
-		zap.String("context", "console"),
-		zap.String("team", ar.Team),
-		zap.String("user", ar.User),
-		zap.String("enterprise", ar.EnterpriseID),
-		zap.String("url", ar.URL),
-	)
-
-	ws, err := text.Workspace(ar.URL)
-	if err != nil {
-		logger.Fatal("Failed to parse workspace from URL",
-			zap.String("context", "console"),
-			zap.String("url", ar.URL),
-			zap.Error(err),
-		)
-	}
-
-	s.AddResource(mcp.NewResource(
-		"slack://"+ws+"/channels",
-		"Directory of Slack channels",
-		mcp.WithResourceDescription("This resource provides a directory of Slack channels."),
-		mcp.WithMIMEType("text/csv"),
-	), channelsHandler.ChannelsResource)
-
-	s.AddResource(mcp.NewResource(
-		"slack://"+ws+"/users",
-		"Directory of Slack users",
-		mcp.WithResourceDescription("This resource provides a directory of Slack users."),
-		mcp.WithMIMEType("text/csv"),
-	), conversationsHandler.UsersResource)
+	reg.addResources()
 
 	return &MCPServer{
 		server: s,
 		logger: logger,
+		reg:    reg,
 	}
+}
+
+// ActivateWorkspace makes a workspace that started after the server was built
+// usable. It returns an error, and marks the workspace as failed, when it
+// authenticates to the same Slack team as a workspace that comes earlier in the
+// config.
+func (s *MCPServer) ActivateWorkspace(name string, p *provider.ApiProvider) error {
+	e := s.reg.byName(name)
+	if e == nil {
+		return fmt.Errorf("unknown workspace %q", name)
+	}
+	return s.reg.activate(e, p)
+}
+
+// SetWorkspaceError records why a workspace is not running. retrying says a
+// background retry is under way; without it the error is final.
+func (s *MCPServer) SetWorkspaceError(name string, err error, retrying bool) {
+	if e := s.reg.byName(name); e != nil {
+		e.setFailed(err, retrying)
+	}
+}
+
+// SetWarmupError records the last cache warm-up failure of a workspace; nil
+// clears it. retrying says the warm-up is retried; without it the error is final.
+func (s *MCPServer) SetWarmupError(name string, err error, retrying bool) {
+	if e := s.reg.byName(name); e != nil {
+		e.mu.Lock()
+		e.warmErr, e.warmRetrying = err, retrying && err != nil
+		e.mu.Unlock()
+	}
+}
+
+// WorkspaceActive reports whether the workspace is running. A workspace that
+// was deactivated (a duplicate team) is not, and its supervisor should stop.
+func (s *MCPServer) WorkspaceActive(name string) bool {
+	e := s.reg.byName(name)
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.active
+}
+
+// WorkspacesReady reports whether every configured workspace is ready.
+func (s *MCPServer) WorkspacesReady() bool {
+	return s.reg.router.firstNotReady() == nil
 }
 
 func (s *MCPServer) ServeSSE(addr string) *server.SSEServer {
