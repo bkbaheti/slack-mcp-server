@@ -148,3 +148,27 @@ func TestUnitGrantCoversThroughSymlinkedFolder(t *testing.T) {
 	assert.True(t, GrantCovers(g, filepath.Join(realRoot, "f.txt")))
 	assert.False(t, GrantCovers(g, filepath.Join(root, "realx", "f.txt")))
 }
+
+func TestUnitResolvePath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	p, err := ResolvePath("")
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(home, ".config", "slack-mcp", "approvals.json"), p)
+
+	p, err = ResolvePath("~/x/a.json")
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(home, "x", "a.json"), p)
+
+	p, err = ResolvePath("/tmp/../tmp/a.json")
+	require.NoError(t, err)
+	assert.Equal(t, "/tmp/a.json", p)
+}
+
+func TestUnitStoreWithoutPathFailsClosed(t *testing.T) {
+	s := New("")
+	_, err := s.ChannelApproved("/p", "T", "C")
+	assert.Error(t, err)
+	assert.Error(t, s.Save("/p", "T", "C", nil))
+}

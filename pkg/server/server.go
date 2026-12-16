@@ -28,6 +28,7 @@ const (
 	ToolConversationsHistory        = "conversations_history"
 	ToolConversationsReplies        = "conversations_replies"
 	ToolConversationsAddMessage     = "conversations_add_message"
+	ToolFilesUpload                 = "files_upload"
 	ToolReactionsAdd                = "reactions_add"
 	ToolReactionsRemove             = "reactions_remove"
 	ToolAttachmentGetData           = "attachment_get_data"
@@ -53,6 +54,7 @@ var ValidToolNames = []string{
 	ToolConversationsHistory,
 	ToolConversationsReplies,
 	ToolConversationsAddMessage,
+	ToolFilesUpload,
 	ToolReactionsAdd,
 	ToolReactionsRemove,
 	ToolAttachmentGetData,
@@ -132,6 +134,7 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 		"Slack MCP Server",
 		version.Version,
 		server.WithLogging(),
+		server.WithElicitation(),
 		server.WithRecovery(),
 		server.WithToolHandlerMiddleware(buildErrorRecoveryMiddleware(logger)),
 		server.WithToolHandlerMiddleware(buildLoggerMiddleware(logger)),
@@ -139,7 +142,7 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 	)
 
 	reg := newRegistry(s, workspaces, defaultWorkspace, multi, logger)
-	conv, chans, ugs, saved := bindConversations, bindChannels, bindUsergroups, bindSaved
+	conv, chans, ugs, saved, files := bindConversations, bindChannels, bindUsergroups, bindSaved, bindFiles
 
 	// workspaces_list is always there in multi-workspace mode: it is how a
 	// client finds out which workspaces are up.
@@ -224,6 +227,38 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 				mcp.Description("Only with thread_ts: also post the thread reply to the channel (Slack's 'Also send to channel'). Use sparingly, it notifies the whole channel. Setting it to true without thread_ts is an error. Default false."),
 			),
 		), conv((*handler.ConversationsHandler).ConversationsAddMessageHandler))
+	}
+
+	if shouldAddTool(ToolFilesUpload, enabledTools, "SLACK_MCP_FILES_UPLOAD_TOOL") {
+		reg.add(mcp.NewTool(ToolFilesUpload,
+			mcp.WithDescription("Upload a local file, or text as a file, to a public channel, private channel or direct message (DM, or IM) conversation, optionally in a thread. "+
+				"The first time a channel or a file location is used in a project, the user is asked to approve it in the session. "+
+				"If the user denies the upload, do not retry it. Secret files (keys, .env, credentials, ssh and cloud config) are never uploaded."),
+			mcp.WithTitleAnnotation("Upload File"),
+			mcp.WithDestructiveHintAnnotation(true),
+			mcp.WithString("channel_id",
+				mcp.Required(),
+				mcp.Description("ID of the channel in format Cxxxxxxxxxx or its name starting with #... or @... aka #general or @username_dm."),
+			),
+			mcp.WithString("file_path",
+				mcp.Description("Absolute path of a local file to upload. Give exactly one of file_path or content."),
+			),
+			mcp.WithString("content",
+				mcp.Description("UTF-8 text to upload as a file. Requires filename. Give exactly one of file_path or content."),
+			),
+			mcp.WithString("filename",
+				mcp.Description("Name of the file in Slack. Required with content. Defaults to the base name of file_path."),
+			),
+			mcp.WithString("title",
+				mcp.Description("Title of the file in Slack. Defaults to the file name."),
+			),
+			mcp.WithString("initial_comment",
+				mcp.Description("Message posted together with the file."),
+			),
+			mcp.WithString("thread_ts",
+				mcp.Description("Timestamp in format 1234567890.123456 of an existing message: the file is posted in its thread. Optional, if not provided the file is posted in the channel itself."),
+			),
+		), files((*handler.FilesHandler).FilesUploadHandler))
 	}
 
 	if shouldAddTool(ToolReactionsAdd, enabledTools, "SLACK_MCP_REACTION_TOOL") {
