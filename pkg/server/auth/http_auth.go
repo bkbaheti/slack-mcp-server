@@ -25,8 +25,7 @@ func RequireAPIKey(next http.Handler, logger *zap.Logger) http.Handler {
 			return
 		}
 
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || subtle.ConstantTimeCompare([]byte(key), []byte(token)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(key), []byte(bearerToken(r.Header.Get("Authorization")))) != 1 {
 			logger.Warn("Rejected HTTP request without a valid API key",
 				zap.String("context", "http"),
 				zap.String("method", r.Method),
@@ -39,4 +38,14 @@ func RequireAPIKey(next http.Handler, logger *zap.Logger) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// bearerToken extracts the key from an Authorization header value. The scheme
+// "Bearer" is matched case-insensitively (RFC 7235); a bare key with no scheme
+// is accepted too, as the tool middleware always did.
+func bearerToken(header string) string {
+	if len(header) > 7 && strings.EqualFold(header[:7], "Bearer ") {
+		return header[7:]
+	}
+	return header
 }
