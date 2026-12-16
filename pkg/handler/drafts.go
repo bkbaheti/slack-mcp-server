@@ -437,7 +437,7 @@ func (dh *DraftsHandler) DraftsCreateHandler(ctx context.Context, request mcp.Ca
 	if channel == "" {
 		return nil, errors.New("channel_id is required")
 	}
-	if channel, err = dh.conv.resolveChannelID(ctx, channel); err != nil {
+	if channel, err = dh.conv.resolveStartChannel(ctx, channel); err != nil {
 		return nil, err
 	}
 	if !channelIDRe.MatchString(channel) {

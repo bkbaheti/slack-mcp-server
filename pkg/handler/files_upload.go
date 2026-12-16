@@ -208,7 +208,7 @@ func (fh *FilesHandler) parseUpload(ctx context.Context, request mcp.CallToolReq
 	if channel == "" {
 		return nil, errors.New("channel_id must be a string")
 	}
-	channel, err := fh.conv.resolveChannelID(ctx, channel)
+	channel, err := fh.conv.resolveStartChannel(ctx, channel)
 	if err != nil {
 		return nil, err
 	}

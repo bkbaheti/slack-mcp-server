@@ -100,6 +100,12 @@ type draftsEnv struct {
 
 func newDraftsEnv(t *testing.T) *draftsEnv {
 	t.Helper()
+	return newDraftsEnvWith(t, nil)
+}
+
+// newDraftsEnvWith lets a test wrap the Slack API, to add calls to it.
+func newDraftsEnvWith(t *testing.T, wrap func(provider.SlackAPI) provider.SlackAPI) *draftsEnv {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv(envDraftsTool, "true")
@@ -111,7 +117,11 @@ func newDraftsEnv(t *testing.T) *draftsEnv {
 	require.NoError(t, err)
 
 	fs := newFakeDraftsSlack(t)
-	p := provider.NewWithClient("stdio", uploadAPI{teamID: "T1"}, zap.NewNop())
+	var client provider.SlackAPI = uploadAPI{teamID: "T1"}
+	if wrap != nil {
+		client = wrap(client)
+	}
+	p := provider.NewWithClient("stdio", client, zap.NewNop())
 	p.SkipCache()
 
 	ui := &fakeUI{

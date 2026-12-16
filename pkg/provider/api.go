@@ -233,6 +233,9 @@ type SlackAPI interface {
 	LeaveConversationContext(ctx context.Context, channelID string) (bool, error)
 	JoinConversationContext(ctx context.Context, channelID string) (*slack.Channel, string, []string, error)
 
+	// Used to start a DM with a person who has none yet (conversations.open).
+	OpenConversationContext(ctx context.Context, params *slack.OpenConversationParameters) (*slack.Channel, bool, bool, error)
+
 	// Used to get messages
 	GetConversationHistoryContext(ctx context.Context, params *slack.GetConversationHistoryParameters) (*slack.GetConversationHistoryResponse, error)
 	GetConversationRepliesContext(ctx context.Context, params *slack.GetConversationRepliesParameters) (msgs []slack.Message, hasMore bool, nextCursor string, err error)
@@ -324,6 +327,7 @@ type ApiProvider struct {
 	lastForcedChannelsRefresh time.Time
 	channelsMu                sync.RWMutex // protects lastForcedChannelsRefresh
 	fetchChannelsMu           sync.Mutex   // serializes fetchAndStoreChannels calls
+	dmMu                      sync.Mutex   // serializes OpenDM's copy-on-write of the channels snapshot
 
 	// sleepFn waits for d or until ctx is done; nil means use the real timer.
 	// Injectable so tests can exercise 429 retries without real delays.
@@ -457,6 +461,10 @@ func (c *MCPSlackClient) LeaveConversationContext(ctx context.Context, channelID
 
 func (c *MCPSlackClient) JoinConversationContext(ctx context.Context, channelID string) (*slack.Channel, string, []string, error) {
 	return c.slackClient.JoinConversationContext(ctx, channelID)
+}
+
+func (c *MCPSlackClient) OpenConversationContext(ctx context.Context, params *slack.OpenConversationParameters) (*slack.Channel, bool, bool, error) {
+	return c.slackClient.OpenConversationContext(ctx, params)
 }
 
 func (c *MCPSlackClient) GetConversationsContext(ctx context.Context, params *slack.GetConversationsParameters) ([]slack.Channel, string, error) {
@@ -1634,6 +1642,77 @@ func (ap *ApiProvider) ProvideUsersMap() *UsersCache {
 func (ap *ApiProvider) ProvideChannelsMaps() *ChannelsCache {
 	// Atomic load - no lock needed, snapshot is immutable
 	return ap.channelsSnapshot.Load()
+}
+
+// FindDM returns the cached DM with the user, if there is one.
+func (ap *ApiProvider) FindDM(userID string) (Channel, bool) {
+	cm := ap.channelsSnapshot.Load()
+	if cm == nil {
+		return Channel{}, false
+	}
+	for _, c := range cm.Channels {
+		if c.IsIM && c.User == userID {
+			return c, true
+		}
+	}
+	return Channel{}, false
+}
+
+// OpenDM returns the DM with one user. A DM already in the channel cache is
+// used as is. Otherwise Slack's conversations.open starts it (it shows nothing
+// to the other person until a message is sent) and the new DM goes into the
+// channel cache, named like the other DMs: "@<handle>".
+func (ap *ApiProvider) OpenDM(ctx context.Context, userID string) (Channel, error) {
+	if c, ok := ap.FindDM(userID); ok {
+		return c, nil
+	}
+	opened, _, _, err := ap.client.OpenConversationContext(ctx, &slack.OpenConversationParameters{
+		Users:    []string{userID},
+		ReturnIM: true,
+	})
+	if err != nil {
+		return Channel{}, err
+	}
+	if opened == nil || opened.ID == "" {
+		return Channel{}, errors.New("Slack returned no conversation")
+	}
+
+	var users map[string]slack.User
+	if um := ap.usersSnapshot.Load(); um != nil {
+		users = um.Users
+	}
+	ch := mapChannel(opened.ID, opened.Name, opened.NameNormalized, "", "", userID, nil, 0,
+		true, false, false, false, users)
+
+	// Copy on write, as the refreshes do: readers hold an immutable snapshot.
+	ap.dmMu.Lock()
+	defer ap.dmMu.Unlock()
+	current := ap.channelsSnapshot.Load()
+	next := &ChannelsCache{
+		Channels:    make(map[string]Channel, len(current.Channels)+1),
+		ChannelsInv: make(map[string]string, len(current.ChannelsInv)+1),
+	}
+	for k, v := range current.Channels {
+		next.Channels[k] = v
+	}
+	for k, v := range current.ChannelsInv {
+		next.ChannelsInv[k] = v
+	}
+	next.Channels[ch.ID] = ch
+	next.ChannelsInv[ch.Name] = ch.ID
+	ap.channelsSnapshot.Store(next)
+	return ch, nil
+}
+
+// SeedCaches replaces the in-memory caches. It is for tests of code that reads
+// them; nil leaves a cache as it is.
+func (ap *ApiProvider) SeedCaches(users *UsersCache, channels *ChannelsCache) {
+	if users != nil {
+		ap.usersSnapshot.Store(users)
+	}
+	if channels != nil {
+		ap.channelsSnapshot.Store(channels)
+	}
 }
 
 func (ap *ApiProvider) IsReady() (bool, error) {

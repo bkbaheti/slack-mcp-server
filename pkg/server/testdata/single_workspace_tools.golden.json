@@ -113,7 +113,7 @@
           "type": "string"
         },
         "channel_id": {
-          "description": "ID of the channel in format Cxxxxxxxxxx or its name starting with #... or @... aka #general or @username_dm.",
+          "description": "ID of the channel in format Cxxxxxxxxxx or its name starting with #... or @... aka #general or @username_dm. A user ID (Uxxxxxxxxxx) or an @handle with no DM yet starts a DM with that person.",
           "type": "string"
         },
         "content_type": {

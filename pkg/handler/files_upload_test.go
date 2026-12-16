@@ -151,6 +151,12 @@ type filesEnv struct {
 
 func newFilesEnv(t *testing.T) *filesEnv {
 	t.Helper()
+	return newFilesEnvWith(t, nil)
+}
+
+// newFilesEnvWith lets a test wrap the Slack API, to add calls to it.
+func newFilesEnvWith(t *testing.T, wrap func(provider.SlackAPI) provider.SlackAPI) *filesEnv {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv(envFilesUploadTool, "true")
@@ -164,7 +170,11 @@ func newFilesEnv(t *testing.T) *filesEnv {
 	fs := newFakeUploadSlack(t)
 	auths := new(int)
 	api := uploadAPI{client: slack.New("xoxp-test", slack.OptionAPIURL(fs.srv.URL+"/")), teamID: "T1", auths: auths}
-	p := provider.NewWithClient("stdio", api, zap.NewNop())
+	var client provider.SlackAPI = api
+	if wrap != nil {
+		client = wrap(api)
+	}
+	p := provider.NewWithClient("stdio", client, zap.NewNop())
 	p.SkipCache()
 
 	ui := &fakeUI{

@@ -332,7 +332,7 @@ For each call the server decides in this order:
 Write tools never use `default_workspace`. They need an explicit `workspace` or a channel that exists in exactly one workspace. Two more safety rules apply to write tools:
 
 - A write is placed from the channel only when every configured workspace is ready. If one is still loading its caches, or is in error, the call fails with `workspace hw is not ready (starting); pass workspace explicitly`, because that workspace could hold the same channel name or ID. Read tools keep inferring from the ready workspaces.
-- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The write tools are `conversations_add_message`, `conversations_update_message`, `conversations_delete_message`, `files_upload`, `drafts_create`, `drafts_delete`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
+- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The same holds for a user ID (`user U123 belongs to workspace pro, not hw`). Without `workspace`, a user ID, or an `@handle` that is no DM or channel anywhere, is looked up in each workspace's users cache; exactly one match picks that workspace, more than one is an error. The write tools are `conversations_add_message`, `conversations_update_message`, `conversations_delete_message`, `files_upload`, `drafts_create`, `drafts_delete`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
 
 Search tools and unread tracking are not available for bot tokens, and saved items need `xoxc`/`xoxd` tokens. In multi-workspace mode such a tool is listed if at least one configured workspace can use it (decided from the token types in the file, not from which workspaces have started); a call routed to a workspace that cannot returns a clear error. The set of tools and the `workspace` enum never change while the server runs. The team names in the `workspace` description are those known when the server starts.
 
@@ -358,6 +358,8 @@ In multi-workspace mode the resources are registered once per configured workspa
 ### Uploading files and approvals
 
 `files_upload` lets the model send a file to Slack, but only to channels and file locations that **you** approved for the current project. The model cannot approve anything: the approval is a dialog that your MCP client shows to you (MCP elicitation), and there is no tool that adds an approval.
+
+`channel_id` may be a user ID (`Uxxxxxxxxxx`) or an `@handle` of a person you have no DM with yet: the server starts the DM first, then the policy and approval checks run on the new `D...` ID, and the dialog names the person (`DM @anna (D123)`).
 
 Requirements and how it works:
 
@@ -404,6 +406,8 @@ The server never logs file content, `content` or `initial_comment`. It logs the 
 
 `drafts_create`, `drafts_list` and `drafts_delete` manage the **unsent** drafts of the signed-in user. They are off by default: set `SLACK_MCP_DRAFTS_TOOL` (`true`, `1` or `yes` for every channel, a comma-separated list of channel IDs to allow only those, `!C123` to block a channel) or list the tools in `SLACK_MCP_ENABLED_TOOLS`. The channel list applies to `drafts_create` and `drafts_delete` (for a delete, the channel of the draft). If your MCP client supports elicitation, `drafts_delete` and `drafts_create` with `replace_draft_id` ask you first ("Delete your draft in ...?", with the start of the draft text; the default answer is keep). A client without elicitation support cannot ask, so the setting is the consent. `drafts_create` and `drafts_delete` count as write tools: in many-workspaces mode they need the `workspace` argument or a channel that exists in one workspace only.
 
+`drafts_create` also accepts a user ID (`Uxxxxxxxxxx`) or an `@handle` of a person you have no DM with yet as `channel_id`: the server starts the DM first, then `SLACK_MCP_DRAFTS_TOOL` is checked against the new `D...` ID.
+
 Drafts are a Slack client API. They work only with a browser session: an `xoxc` token plus the `xoxd` cookie of the workspace (`SLACK_MCP_XOXC_TOKEN` and `SLACK_MCP_XOXD_TOKEN`, or `xoxc_token` and `xoxd_token` in the workspaces file). That pair is used for drafts even when an `xoxp` token is also set and is the one the server uses for everything else. OAuth user (`xoxp`) and bot (`xoxb`) tokens get `not_allowed_token_type` from Slack. If you run with an OAuth token only, set `SLACK_MCP_SESSION_CREDS_COMMAND` to a command that prints `{"xoxc": "...", "d": "..."}`; it is used in single-workspace mode only (many-workspaces mode ignores it, with a startup warning, because one command cannot know which workspace it belongs to; a workspace without its own browser session gets a clear error from the drafts tools).
 
 Draft text is private until you send it: it is replaced by its length in the request log, and a message that quotes an existing draft (when a channel already has one) is shown to the model but kept out of the server log. The old argument name `broadcast` is refused with an error that points to `reply_broadcast`.
@@ -433,6 +437,8 @@ Write tools (`conversations_add_message`, `conversations_update_message`, `conve
 2. Explicitly list them in `SLACK_MCP_ENABLED_TOOLS`
 
 `conversations_update_message` is registered whenever `conversations_add_message` is enabled, by `SLACK_MCP_ADD_MESSAGE_TOOL` or by `SLACK_MCP_ENABLED_TOOLS`; it follows the same channel list.
+
+To message someone you have no DM with yet, `conversations_add_message` accepts a user ID (`Uxxxxxxxxxx`) or an `@handle` as `channel_id`. The server starts the DM (Slack `conversations.open`, invisible to the other person until a message is sent), and `SLACK_MCP_ADD_MESSAGE_TOOL` is checked against the new `D...` ID. `conversations_update_message` and the other tools do not do this.
 
 Usergroups tools (`usergroups_list`, `usergroups_me`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`) are **registered by default**. They require appropriate OAuth scopes (`usergroups:read` for read operations, `usergroups:write` for write operations).
 

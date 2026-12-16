@@ -221,7 +221,7 @@ func (r *registry) activate(e *wsEntry, p *provider.ApiProvider) error {
 	e.mu.Lock()
 	e.active = true
 	e.err, e.retrying, e.warmErr, e.warmRetrying = nil, false, nil, false
-	e.channels = p.ProvideChannelsMaps
+	e.channels, e.users = p.ProvideChannelsMaps, p.ProvideUsersMap
 	e.ready = func() bool { ok, _ := p.IsReady(); return ok }
 	e.handlers, e.prov = hs, p
 	e.team, e.teamID, e.user, e.userID = team, teamID, user, userID
@@ -244,7 +244,7 @@ func (e *wsEntry) deactivate(err error) {
 	e.active = false
 	e.err, e.retrying = err, false
 	e.handlers, e.prov = nil, nil
-	e.channels, e.ready = nil, nil
+	e.channels, e.users, e.ready = nil, nil, nil
 	e.team, e.teamID, e.user, e.userID = "", "", "", ""
 	e.tools = map[string]server.ToolHandlerFunc{}
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -304,4 +305,88 @@ func TestUnitWriteToolsList(t *testing.T) {
 	for _, name := range WriteTools {
 		assert.Contains(t, ValidToolNames, name, "every write tool must be a known tool")
 	}
+}
+
+// withUsers gives a fake workspace a users cache: ID to handle.
+func withUsers(e *wsEntry, users map[string]string) *wsEntry {
+	cache := &provider.UsersCache{Users: map[string]slack.User{}, UsersInv: map[string]string{}}
+	for id, handle := range users {
+		cache.Users[id] = slack.User{ID: id, Name: handle}
+		cache.UsersInv[handle] = id
+	}
+	e.users = func() *provider.UsersCache { return cache }
+	return e
+}
+
+func TestUnitRouterResolveUser(t *testing.T) {
+	newRouter := func() *router {
+		hw := withUsers(fakeEntry("hw", []string{"CHW1", "DHW1"}, []string{"#hw-only", "@alice"}),
+			map[string]string{"UHW0001": "hwonly", "UBOTH01": "both", "UALICE1": "alice"})
+		pro := withUsers(fakeEntry("pro", []string{"CPRO1"}, []string{"#pro-only"}),
+			map[string]string{"UPRO0001": "proonly", "UBOTH01": "both", "WPRO0002": "wuser"})
+		return newTestRouter("", hw, pro)
+	}
+	const write = ToolConversationsAddMessage
+
+	tests := []struct {
+		name    string
+		tool    string
+		args    map[string]any
+		want    string
+		wantErr string
+	}{
+		{name: "U ID known by one workspace", tool: write, args: map[string]any{"channel_id": "UHW0001"}, want: "hw"},
+		{name: "U ID known by the other", tool: write, args: map[string]any{"channel_id": "UPRO0001"}, want: "pro"},
+		{name: "W ID", tool: write, args: map[string]any{"channel_id": "WPRO0002"}, want: "pro"},
+		{name: "U ID known by two", tool: write, args: map[string]any{"channel_id": "UBOTH01"}, wantErr: "user UBOTH01 exists in hw and pro; pass workspace"},
+		{name: "U ID known by none, write", tool: write, args: map[string]any{"channel_id": "UGHOST1"}, wantErr: "pass workspace (one of: hw, pro)"},
+		{name: "handle only in one users cache", tool: write, args: map[string]any{"channel_id": "@proonly"}, want: "pro"},
+		{name: "handle in two users caches", tool: write, args: map[string]any{"channel_id": "@both"}, wantErr: "user @both exists in hw and pro; pass workspace"},
+		{name: "handle that is a DM in one workspace keeps the channel rule", tool: write, args: map[string]any{"channel_id": "@alice"}, want: "hw"},
+		{name: "handle in no cache", tool: write, args: map[string]any{"channel_id": "@nobody"}, wantErr: "pass workspace (one of: hw, pro)"},
+		{name: "explicit workspace knows the user", tool: write, args: map[string]any{"workspace": "pro", "channel_id": "UPRO0001"}, want: "pro"},
+		{name: "explicit workspace, user of the other", tool: write, args: map[string]any{"workspace": "hw", "channel_id": "UPRO0001"}, wantErr: "user UPRO0001 belongs to workspace pro, not hw"},
+		{name: "explicit workspace, user of both", tool: write, args: map[string]any{"workspace": "hw", "channel_id": "UBOTH01"}, want: "hw"},
+		{name: "explicit workspace, user of neither", tool: write, args: map[string]any{"workspace": "hw", "channel_id": "UGHOST1"}, want: "hw"},
+		{name: "read tool, user known by none, has no default", tool: ToolConversationsHistory, args: map[string]any{"channel_id": "UGHOST1"}, wantErr: "pass workspace"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := newRouter().resolve(tt.tool, tt.args)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.name)
+		})
+	}
+
+	t.Run("a user in no cache falls through to the default for a read", func(t *testing.T) {
+		r := newRouter()
+		r.defaultName = "pro"
+		got, err := r.resolve(ToolConversationsHistory, map[string]any{"channel_id": "UGHOST1"})
+		require.NoError(t, err)
+		assert.Equal(t, "pro", got.name)
+	})
+
+	t.Run("a write does not infer while a workspace is not ready", func(t *testing.T) {
+		hw := withUsers(fakeEntry("hw", nil, nil), map[string]string{"UHW0001": "hwonly"})
+		r := newTestRouter("", hw, startingEntry("pro"))
+		for _, ch := range []string{"UHW0001", "@hwonly"} {
+			_, err := r.resolve(write, map[string]any{"channel_id": ch})
+			require.Error(t, err, ch)
+			assert.Contains(t, err.Error(), "workspace pro is not ready")
+		}
+	})
+
+	t.Run("the mix-up guard ignores a workspace that is not ready", func(t *testing.T) {
+		hw := fakeEntry("hw", nil, nil)
+		pro := withUsers(startingEntry("pro"), map[string]string{"UPRO0001": "proonly"})
+		r := newTestRouter("", hw, pro)
+		got, err := r.resolve(write, map[string]any{"workspace": "hw", "channel_id": "UPRO0001"})
+		require.NoError(t, err)
+		assert.Equal(t, "hw", got.name)
+	})
 }
