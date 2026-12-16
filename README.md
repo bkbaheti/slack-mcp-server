@@ -277,17 +277,27 @@ For each call the server decides in this order:
 3. Read tools only: `default_workspace`, if set.
 4. Otherwise an error: `pass workspace (one of: hw, pro)`.
 
-Write tools never use `default_workspace`. They need an explicit `workspace` or a channel that exists in exactly one workspace. The write tools are `conversations_add_message`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
+Write tools never use `default_workspace`. They need an explicit `workspace` or a channel that exists in exactly one workspace. Two more safety rules apply to write tools:
 
-Search tools and unread tracking are not available for bot tokens, and saved items need `xoxc`/`xoxd` tokens. In multi-workspace mode such a tool is listed if at least one workspace can use it; a call routed to a workspace that cannot returns a clear error.
+- A write is placed from the channel only when every configured workspace is ready. If one is still loading its caches, or is in error, the call fails with `workspace hw is not ready (starting); pass workspace explicitly`, because that workspace could hold the same channel name or ID. Read tools keep inferring from the ready workspaces.
+- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The write tools are `conversations_add_message`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
+
+Search tools and unread tracking are not available for bot tokens, and saved items need `xoxc`/`xoxd` tokens. In multi-workspace mode such a tool is listed if at least one configured workspace can use it (decided from the token types in the file, not from which workspaces have started); a call routed to a workspace that cannot returns a clear error. The set of tools and the `workspace` enum never change while the server runs. The team names in the `workspace` description are those known when the server starts.
 
 ### `workspaces_list`
 
-Registered only in multi-workspace mode. Returns CSV with the columns `name, team, team_id, user, user_id, default, status`. `status` is `ready`, `starting` (caches still loading) or `error: <message>`.
+Registered only in multi-workspace mode, and always, even when `SLACK_MCP_ENABLED_TOOLS` or `--enabled-tools` is set (naming it there is ignored; in single-workspace mode it is ignored with a warning). Returns CSV with the columns `name, team, team_id, user, user_id, default, status`. `status` is `ready`, `starting` (caches still loading) or `error: <message>`.
 
 ### When one workspace fails
 
-One workspace with a bad or expired token does not stop the others. At startup its error is logged, it is marked `error` in `workspaces_list`, and any call routed to it returns `workspace hw is unavailable: <reason>`. Restart the server after fixing the token. Each workspace warms its caches independently and concurrently; with the `stdio` transport the server waits until every workspace has finished warming up (or failed) before it starts answering.
+One workspace failing does not stop the others, and the HTTP and SSE servers never wait for workspaces to start.
+
+- A permanent Slack auth error (`invalid_auth`, `not_authed`, `token_revoked`, `token_expired`, `account_inactive` and the like) marks the workspace `error: <reason>`. It is not retried; fix the token and restart.
+- A transient error (network down, DNS, timeouts, HTTP 5xx, rate limits) is retried in the background with exponential backoff, starting at 2 seconds and capped at 5 minutes, until it works. This covers a service that starts at login before the network is up. While it retries, the status is `error: <reason> (retrying in the background)`. When a retry works, the workspace is used without a restart.
+- A failed cache warm-up is retried the same way. Until it works the status is `error: cache warm-up failed: <reason> (retrying in the background)`, and calls to that workspace fail with the same text. A later success clears it.
+- If two entries authenticate to the same Slack team, the later one in the file is marked `error: duplicate of <name> (same team)`.
+- Calls routed to a workspace that is not usable return `workspace hw is unavailable: <reason>`.
+- With the `stdio` transport the server waits until every workspace is ready or has failed at least once, so a workspace that keeps retrying does not block it.
 
 ### Resources
 
