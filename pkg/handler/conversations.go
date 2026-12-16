@@ -1966,14 +1966,14 @@ func (ch *ConversationsHandler) parseParamsToolUpdateMessage(ctx context.Context
 		return nil, fmt.Errorf("conversations_update_message tool is not allowed for channel %q, applied policy: %s", channel, toolConfig)
 	}
 
-	ts := request.GetString("ts", "")
+	ts, err := parseTimestampArg(request, "ts")
+	if err != nil {
+		ch.logger.Error("Invalid ts in update-message params", zap.Error(err))
+		return nil, err
+	}
 	if ts == "" {
 		ch.logger.Error("ts missing in update-message params")
-		return nil, errors.New("ts must be a string")
-	}
-	if !strings.Contains(ts, ".") {
-		ch.logger.Error("Invalid ts format", zap.String("ts", ts))
-		return nil, errors.New("ts must be a valid timestamp in format 1234567890.123456")
+		return nil, errors.New("ts is required, a timestamp like 1234567890.123456")
 	}
 
 	msgText := request.GetString("text", "")
