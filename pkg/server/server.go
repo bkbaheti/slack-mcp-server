@@ -776,7 +776,7 @@ func buildLoggerMiddleware(logger *zap.Logger) server.ToolHandlerMiddleware {
 		return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			logger.Info("Request received",
 				zap.String("tool", req.Params.Name),
-				zap.Any("params", req.Params),
+				zap.Any("params", redactedLogParams(req.Params)),
 			)
 
 			startTime := time.Now()
@@ -793,4 +793,38 @@ func buildLoggerMiddleware(logger *zap.Logger) server.ToolHandlerMiddleware {
 			return res, err
 		}
 	}
+}
+
+// redactedArguments lists, per tool, the arguments whose values must never
+// reach a log: file text and message text of uploads and drafts. Add every new
+// tool that takes such content here.
+var redactedArguments = map[string][]string{
+	ToolFilesUpload: {"content", "initial_comment"},
+}
+
+// redactedLogParams returns a copy of the call parameters that is safe to log:
+// for the tools in redactedArguments the sensitive values are replaced with
+// their length. Other tools are logged as they are.
+func redactedLogParams(params mcp.CallToolParams) mcp.CallToolParams {
+	secret, ok := redactedArguments[params.Name]
+	if !ok {
+		return params
+	}
+	args, ok := params.Arguments.(map[string]any)
+	if !ok {
+		// Unknown shape: log nothing rather than risk the content.
+		params.Arguments = "[redacted]"
+		return params
+	}
+	safe := make(map[string]any, len(args))
+	for k, v := range args {
+		safe[k] = v
+	}
+	for _, k := range secret {
+		if v, present := safe[k]; present {
+			safe[k] = fmt.Sprintf("[redacted, %d chars]", len(fmt.Sprint(v)))
+		}
+	}
+	params.Arguments = safe
+	return params
 }

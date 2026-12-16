@@ -94,6 +94,15 @@ func (s *Store) load() (*File, error) {
 	if s.path == "" {
 		return nil, errors.New("no approvals file is configured")
 	}
+	if info, err := os.Stat(s.path); err == nil {
+		// Anyone who can write this file can approve uploads: refuse it.
+		if info.Mode().Perm()&0o022 != 0 {
+			return nil, fmt.Errorf("the approvals file %s can be written by other users (mode %o): run chmod 600 on it", s.path, info.Mode().Perm())
+		}
+		if !ownedByCurrentUser(info) {
+			return nil, fmt.Errorf("the approvals file %s belongs to another user", s.path)
+		}
+	}
 	raw, err := os.ReadFile(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return &File{Version: FileVersion, Projects: map[string]*Project{}}, nil
@@ -235,6 +244,11 @@ func (s *Store) write(f *File) error {
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return fmt.Errorf("cannot create %s: %w", dir, err)
+	}
+	// An older, looser folder is tightened. Not ours to change? Then the
+	// chmod fails and the file mode (0600) still protects the content.
+	if info, err := os.Stat(dir); err == nil && info.Mode().Perm() != dirMode && ownedByCurrentUser(info) {
+		_ = os.Chmod(dir, dirMode)
 	}
 	tmp, err := os.CreateTemp(dir, ".approvals-*.tmp")
 	if err != nil {

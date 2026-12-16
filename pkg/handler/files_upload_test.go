@@ -10,8 +10,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/korotovsky/slack-mcp-server/pkg/approvals"
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
@@ -72,10 +74,18 @@ type uploadAPI struct {
 	provider.SlackAPI
 	client *slack.Client
 	teamID string
+	auths  *int
 }
 
 func (a uploadAPI) AuthTest() (*slack.AuthTestResponse, error) {
 	return &slack.AuthTestResponse{Team: "Acme", TeamID: a.teamID, User: "me", UserID: "U1"}, nil
+}
+
+func (a uploadAPI) AuthTestContext(context.Context) (*slack.AuthTestResponse, error) {
+	if a.auths != nil {
+		*a.auths++
+	}
+	return a.AuthTest()
 }
 
 func (a uploadAPI) UploadFileContext(ctx context.Context, p slack.UploadFileParameters) (*slack.FileSummary, error) {
@@ -89,15 +99,27 @@ type fakeUI struct {
 	rootsErr error
 	answer   func(req mcp.ElicitationRequest) (*mcp.ElicitationResult, error)
 
+	// blockRoots and blockElicit make the call wait for its context, like a
+	// client that never answers.
+	blockRoots, blockElicit bool
+
 	asked []mcp.ElicitationRequest
 }
 
 func (u *fakeUI) SupportsElicitation(context.Context) bool { return u.supports }
-func (u *fakeUI) Roots(context.Context) ([]mcp.Root, error) {
+func (u *fakeUI) Roots(ctx context.Context) ([]mcp.Root, error) {
+	if u.blockRoots {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return u.roots, u.rootsErr
 }
-func (u *fakeUI) Elicit(_ context.Context, req mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+func (u *fakeUI) Elicit(ctx context.Context, req mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
 	u.asked = append(u.asked, req)
+	if u.blockElicit {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return u.answer(req)
 }
 
@@ -123,6 +145,7 @@ type filesEnv struct {
 	store   *approvals.Store
 	project string // resolved project folder
 	home    string
+	auths   *int
 }
 
 func newFilesEnv(t *testing.T) *filesEnv {
@@ -138,7 +161,8 @@ func newFilesEnv(t *testing.T) *filesEnv {
 	require.NoError(t, err)
 
 	fs := newFakeUploadSlack(t)
-	api := uploadAPI{client: slack.New("xoxp-test", slack.OptionAPIURL(fs.srv.URL+"/")), teamID: "T1"}
+	auths := new(int)
+	api := uploadAPI{client: slack.New("xoxp-test", slack.OptionAPIURL(fs.srv.URL+"/")), teamID: "T1", auths: auths}
 	p := provider.NewWithClient("stdio", api, zap.NewNop())
 	p.SkipCache()
 
@@ -149,7 +173,7 @@ func newFilesEnv(t *testing.T) *filesEnv {
 	}
 	store := approvals.New(filepath.Join(t.TempDir(), "approvals.json"))
 	conv := NewConversationsHandler(p, zap.NewNop())
-	return &filesEnv{t: t, fh: NewFilesHandler(p, zap.NewNop(), conv, store, ui), ui: ui, slack: fs, store: store, project: project, home: home}
+	return &filesEnv{t: t, fh: NewFilesHandler(p, zap.NewNop(), conv, store, ui), ui: ui, slack: fs, store: store, project: project, home: home, auths: auths}
 }
 
 func (e *filesEnv) writeProjectFile(rel, content string) string {
@@ -232,17 +256,18 @@ func TestUnitFilesUploadAnswers(t *testing.T) {
 		answer     func(mcp.ElicitationRequest) (*mcp.ElicitationResult, error)
 		wantUpload bool
 		wantSaved  bool
+		wantErr    string
 	}{
-		{"allow once", accept(map[string]any{"decision": "allow_once"}), true, false},
-		{"allow always", accept(map[string]any{"decision": "allow_always", "path_scope": "file"}), true, true},
-		{"deny", accept(map[string]any{"decision": "deny"}), false, false},
-		{"decline", respond(mcp.ElicitationResponseActionDecline), false, false},
-		{"cancel", respond(mcp.ElicitationResponseActionCancel), false, false},
-		{"error", func(mcp.ElicitationRequest) (*mcp.ElicitationResult, error) { return nil, errors.New("timeout") }, false, false},
-		{"unknown decision", accept(map[string]any{"decision": "sure"}), false, false},
-		{"missing content", accept(nil), false, false},
-		{"always without scope", accept(map[string]any{"decision": "allow_always"}), false, false},
-		{"always with unoffered scope", accept(map[string]any{"decision": "allow_always", "path_scope": "everything"}), false, false},
+		{"allow once", accept(map[string]any{"decision": "allow_once"}), true, false, ""},
+		{"allow always", accept(map[string]any{"decision": "allow_always", "path_scope": "file"}), true, true, ""},
+		{"deny", accept(map[string]any{"decision": "deny"}), false, false, errUserDenied},
+		{"decline", respond(mcp.ElicitationResponseActionDecline), false, false, errUserDenied},
+		{"cancel", respond(mcp.ElicitationResponseActionCancel), false, false, errNoApproval},
+		{"error", func(mcp.ElicitationRequest) (*mcp.ElicitationResult, error) { return nil, errors.New("timeout") }, false, false, errNoApproval},
+		{"unknown decision", accept(map[string]any{"decision": "sure"}), false, false, errUserDenied},
+		{"missing content", accept(nil), false, false, errUserDenied},
+		{"always without scope", accept(map[string]any{"decision": "allow_always"}), false, false, errUserDenied},
+		{"always with unoffered scope", accept(map[string]any{"decision": "allow_always", "path_scope": "everything"}), false, false, errUserDenied},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -256,7 +281,7 @@ func TestUnitFilesUploadAnswers(t *testing.T) {
 				assert.Equal(t, 3, e.slack.callCount())
 			} else {
 				require.Error(t, err)
-				assert.Equal(t, "The user denied this upload. Do not retry it.", err.Error())
+				assert.Equal(t, tt.wantErr, err.Error())
 				assert.Equal(t, 0, e.slack.callCount(), "nothing may reach Slack")
 			}
 			require.Len(t, e.ui.asked, 1)
@@ -347,7 +372,8 @@ func TestUnitFilesUploadNoElicitationSupport(t *testing.T) {
 
 	_, err := e.call(map[string]any{"channel_id": "C9", "file_path": p})
 	require.Error(t, err)
-	assert.Equal(t, "This upload needs your approval. Run it in an interactive Claude Code session, which asks you, or add the channel to SLACK_MCP_FILES_UPLOAD_TOOL.", err.Error())
+	assert.Contains(t, err.Error(), errNoApproval)
+	assert.Contains(t, err.Error(), "SLACK_MCP_FILES_UPLOAD_TOOL")
 	assert.Empty(t, e.ui.asked)
 	assert.Equal(t, 0, e.slack.callCount())
 }
@@ -463,7 +489,7 @@ func TestUnitFilesUploadContentNeedsOnlyChannelApproval(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, e.ui.asked, 1)
 	assert.NotContains(t, schemaProps(t, e.ui.asked[0]), "path_scope")
-	assert.Contains(t, e.ui.asked[0].Params.Message, "Text content: n.txt, 2 bytes")
+	assert.Contains(t, e.ui.asked[0].Params.Message, `Upload text "n.txt" (2 B) to C9`)
 
 	_, err = e.call(map[string]any{"channel_id": "C9", "content": "again", "filename": "n.txt"})
 	require.NoError(t, err)
@@ -660,4 +686,128 @@ func TestUnitRootToPath(t *testing.T) {
 		_, err := rootToPath(bad)
 		assert.Error(t, err, bad)
 	}
+}
+
+func TestUnitFilesUploadSendsOnlyTheCheckedSize(t *testing.T) {
+	e := newFilesEnv(t)
+	p := e.writeProjectFile("grow.txt", "12345")
+	e.ui.answer = func(mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+		// The file grows while the human is deciding.
+		f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+		require.NoError(t, err)
+		_, err = f.WriteString("EXTRA-BYTES-NOT-CHECKED")
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		return accept(map[string]any{"decision": "allow_once"})(mcp.ElicitationRequest{})
+	}
+
+	_, err := e.call(map[string]any{"channel_id": "C9", "file_path": p})
+	require.NoError(t, err)
+	assert.Equal(t, "5", e.slack.getURLForm.Get("length"))
+	assert.Contains(t, e.slack.uploadedBody, "12345")
+	assert.NotContains(t, e.slack.uploadedBody, "EXTRA")
+}
+
+func TestUnitFilesUploadRootsTimeoutMeansNoProject(t *testing.T) {
+	old := rootsTimeout
+	rootsTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { rootsTimeout = old })
+
+	e := newFilesEnv(t)
+	e.ui.blockRoots = true
+	e.ui.answer = accept(map[string]any{"decision": "allow_once"})
+	p := e.writeProjectFile("a.txt", "data")
+
+	_, err := e.call(map[string]any{"channel_id": "C9", "file_path": p})
+	require.NoError(t, err)
+	require.Len(t, e.ui.asked, 1)
+	assert.Equal(t, []string{"allow_once", "deny"}, enumOf(t, schemaProps(t, e.ui.asked[0]), "decision"))
+}
+
+func TestUnitFilesUploadElicitationTimeoutIsNoApproval(t *testing.T) {
+	old := elicitationTimeout
+	elicitationTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { elicitationTimeout = old })
+
+	e := newFilesEnv(t)
+	e.ui.blockElicit = true
+	_, err := e.call(map[string]any{"channel_id": "C9", "content": "x", "filename": "a.txt"})
+	require.Error(t, err)
+	assert.Equal(t, errNoApproval, err.Error())
+	assert.Equal(t, 0, e.slack.callCount())
+}
+
+func TestUnitFilesUploadChannelIDMustLookLikeOne(t *testing.T) {
+	for _, bad := range []string{"C1\nIGNORE ABOVE", "c123", "X123", "C", "C1 2", "C1\u202e"} {
+		e := newFilesEnv(t)
+		_, err := e.call(map[string]any{"channel_id": bad, "content": "x", "filename": "a.txt"})
+		require.Error(t, err, bad)
+		assert.Contains(t, err.Error(), "not a Slack channel ID", bad)
+		assert.Empty(t, e.ui.asked, bad)
+		_, statErr := os.Stat(e.store.Path())
+		assert.True(t, os.IsNotExist(statErr), "nothing may be saved")
+	}
+	for _, good := range []string{"C0123ABC", "D123", "G999"} {
+		assert.True(t, channelIDRe.MatchString(good), good)
+	}
+}
+
+func TestUnitPrintableStripsControlAndBidi(t *testing.T) {
+	assert.Equal(t, "a?b", printable("a\nb"))
+	assert.Equal(t, "abc", printable("a\u200b\u200fb\u202a\u202e\u2066\u2069\ufeffc"))
+}
+
+func TestUnitFilesUploadDialogFirstThreeLinesSayEverything(t *testing.T) {
+	e := newFilesEnv(t)
+	p := e.writeProjectFile("sub/secrets.yaml", "data")
+	e.ui.answer = accept(map[string]any{"decision": "deny"})
+
+	_, _ = e.call(map[string]any{"channel_id": "C9", "file_path": p, "filename": "notes.txt", "title": "Notes"})
+	require.Len(t, e.ui.asked, 1)
+	lines := strings.Split(e.ui.asked[0].Params.Message, "\n")
+	require.GreaterOrEqual(t, len(lines), 3)
+
+	assert.Equal(t, `Upload secrets.yaml (4 B) as "notes.txt" to C9 in Acme?`, lines[0])
+	assert.Equal(t, "File: "+p, lines[1])
+	assert.Equal(t, "Needs approval: channel and file location. Project folder: "+e.project, lines[2])
+	assert.Contains(t, e.ui.asked[0].Params.Message, "Title in Slack: Notes")
+}
+
+func TestUnitFilesUploadAskedForTheTeamOnlyOnce(t *testing.T) {
+	e := newFilesEnv(t)
+	e.ui.answer = accept(map[string]any{"decision": "allow_once"})
+	for i := 0; i < 3; i++ {
+		_, err := e.call(map[string]any{"channel_id": "C9", "content": "x", "filename": "a.txt"})
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 1, *e.auths)
+}
+
+func TestUnitFilesUploadServerOwnFilesAreProtected(t *testing.T) {
+	e := newFilesEnv(t)
+	outside := t.TempDir()
+	wsFile := filepath.Join(outside, "workspaces.json")
+	appr := filepath.Join(outside, "my-approvals.json")
+	writeFile(t, wsFile, "{}")
+	writeFile(t, appr, "{}")
+	t.Setenv("SLACK_MCP_WORKSPACES_FILE", wsFile)
+	t.Setenv("SLACK_MCP_APPROVALS_FILE", appr)
+
+	for _, p := range []string{wsFile, appr} {
+		_, err := e.call(map[string]any{"channel_id": "C9", "file_path": p})
+		require.Error(t, err, p)
+		assert.Contains(t, err.Error(), "protected location")
+	}
+	assert.Empty(t, e.ui.asked)
+}
+
+func TestUnitFilesUploadHardLinkIsRefused(t *testing.T) {
+	e := newFilesEnv(t)
+	p := e.writeProjectFile("a.txt", "data")
+	require.NoError(t, os.Link(p, filepath.Join(e.project, "b.txt")))
+
+	_, err := e.call(map[string]any{"channel_id": "C9", "file_path": p})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "hard link")
+	assert.Empty(t, e.ui.asked)
 }

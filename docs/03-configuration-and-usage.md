@@ -360,20 +360,20 @@ Requirements and how it works:
 - The **project** is the first root the client reports (Claude Code reports the session's working directory). If the client reports no root, there is no project: only "allow once" is offered and nothing is saved.
 - A **channel** needs approval unless it is listed in `SLACK_MCP_FILES_UPLOAD_TOOL` (for example `C123,C456`) or was approved earlier for this project and workspace (saved under the Slack team ID, so renaming a workspace in your config keeps its approvals). `SLACK_MCP_FILES_UPLOAD_TOOL=true` turns the tool on but approves no channel. A channel written as `!C123` is blocked outright.
 - A **file location** (only with `file_path`) needs approval unless the resolved path is a saved file, or is inside a saved folder, of this project. Folders match whole path parts: `/a/b` does not cover `/a/bc`. Uploading `content` needs no path approval.
-- When something needs approval, you get one dialog with the workspace, channel, file, size and project. Choose `allow_once` (upload, remember nothing), `allow_always` (upload and save the channel and the file location for this project; `path_scope` picks `file`, `folder` or `project`) or `deny` (nothing is uploaded and the model is told not to retry). Declining, cancelling or not answering also denies.
+- When something needs approval, you get one dialog with the workspace, channel, file, size and project. Choose `allow_once` (upload, remember nothing), `allow_always` (upload and save the channel and the file location for this project; `path_scope` picks `file`, `folder` or `project`) or `deny` (nothing is uploaded and the model is told not to retry). Declining or choosing `deny` tells the model the user denied it. Cancelling, not answering (the dialog times out after 10 minutes), or a client that cannot ask, such as `claude -p`, tells the model that no approval was given and to ask you in an interactive session.
 
 #### Files that are never uploaded
 
 These checks run first, cannot be approved, and show no dialog:
 
-- A path that does not exist, is a folder, or is not a regular file.
-- A file whose path, after resolving symlinks, is inside `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.config/gh`, `~/.password-store`, `~/.config/slack-mcp` (this server's own config, including the approvals file), `~/.claude`, `~/.claude.json`, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/LaunchAgents`, `~/Library/Application Support/Google/Chrome`, `~/Library/Application Support/Firefox`, `/etc`, `/private/etc`, or any `.git` folder.
+- A path that does not exist, is a folder, is not a regular file, or has more than one hard link.
+- A file whose path, after resolving symlinks, is inside `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.config/gh`, `~/.password-store`, `~/.config/slack-mcp` (this server's own config, including the approvals file), `~/.claude`, `~/.claude.json`, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/LaunchAgents`, `~/Library/Application Support/Google/Chrome`, `~/Library/Application Support/Firefox`, `/etc`, `/private/etc`, `/dev`, `/proc`, the files named by `SLACK_MCP_WORKSPACES_FILE` and `SLACK_MCP_APPROVALS_FILE`, or any `.git` folder. On macOS and Windows these names match without regard to case (`.SSH` is `.ssh`).
 - Extensions `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`, `.kdb`, `.ppk`, `.gpg`, `.pgp`, `.asc`, `.ovpn`, `.mobileprovision`, `.tfstate` (any case).
 - Names `.env` and `.env.*`, `.envrc`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519` (the `.pub` files are allowed), `credentials`, `.bash_history`, `.zsh_history`. The same names are refused as the upload `filename`.
 - Anything over `SLACK_MCP_FILES_UPLOAD_MAX_BYTES` (default 25 MiB, also for `content`).
 - Extensions you add with `SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS`. This only adds to the list; the defaults cannot be removed.
 
-The file is opened without following symlinks and checked again on the open file handle, so a file swapped after the check is not uploaded.
+The file is opened without following symlinks and checked again on the open file handle, including the handle's real path, so a file or parent folder swapped after the check is not uploaded. Exactly the checked number of bytes is sent.
 
 #### Where approvals are saved and how to revoke them
 
@@ -390,6 +390,8 @@ Approvals live in `SLACK_MCP_APPROVALS_FILE` (default `~/.config/slack-mcp/appro
   }
 }
 ```
+
+Keep `SLACK_MCP_APPROVALS_FILE` outside your project folders (the default is fine): the model could otherwise edit it with its file tools. The server refuses an approvals file that other users can write or that belongs to another user.
 
 The server never logs file content, `content` or `initial_comment`. It logs the path, size, channel and your decision.
 
