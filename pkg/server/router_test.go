@@ -219,7 +219,7 @@ func TestUnitRouterWriteNeedsEveryWorkspaceReadyToInfer(t *testing.T) {
 
 func TestUnitRouterWarmupFailureShowsAsError(t *testing.T) {
 	hw := startingEntry("hw")
-	hw.warmErr = errors.New("ratelimited")
+	hw.warmErr, hw.warmRetrying = errors.New("ratelimited"), true
 	r := newTestRouter("hw", hw)
 
 	assert.Equal(t, "error: cache warm-up failed: ratelimited (retrying in the background)", hw.status())

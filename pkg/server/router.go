@@ -34,6 +34,8 @@ type wsEntry struct {
 	err      error
 	retrying bool
 	warmErr  error
+	// warmRetrying: the warm-up is retried; false means the error is final.
+	warmRetrying bool
 
 	// channels returns the workspace's channel cache. It must not block: a
 	// cache that is not ready yet is just empty. ready reports whether the
@@ -77,7 +79,7 @@ func (e *wsEntry) statusLocked() string {
 	case e.readyLocked():
 		return "ready"
 	case e.warmErr != nil:
-		return "error: cache warm-up failed: " + e.warmErr.Error() + " (retrying in the background)"
+		return "error: cache warm-up failed: " + e.warmErr.Error() + e.warmSuffixLocked()
 	default:
 		return "starting"
 	}
@@ -88,6 +90,13 @@ func (e *wsEntry) errTextLocked() string {
 		return e.err.Error() + " (retrying in the background)"
 	}
 	return e.err.Error()
+}
+
+func (e *wsEntry) warmSuffixLocked() string {
+	if e.warmRetrying {
+		return " (retrying in the background)"
+	}
+	return ""
 }
 
 func (e *wsEntry) readyLocked() bool { return e.ready == nil || e.ready() }
@@ -102,7 +111,7 @@ func (e *wsEntry) unavailableError() error {
 	case !e.active:
 		return fmt.Errorf("workspace %s is unavailable: still starting", e.name)
 	case e.warmErr != nil && !e.readyLocked():
-		return fmt.Errorf("workspace %s is unavailable: cache warm-up failed: %v (retrying in the background)", e.name, e.warmErr)
+		return fmt.Errorf("workspace %s is unavailable: cache warm-up failed: %v%s", e.name, e.warmErr, e.warmSuffixLocked())
 	}
 	return nil
 }

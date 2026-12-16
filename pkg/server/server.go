@@ -642,13 +642,25 @@ func (s *MCPServer) SetWorkspaceError(name string, err error, retrying bool) {
 }
 
 // SetWarmupError records the last cache warm-up failure of a workspace; nil
-// clears it.
-func (s *MCPServer) SetWarmupError(name string, err error) {
+// clears it. retrying says the warm-up is retried; without it the error is final.
+func (s *MCPServer) SetWarmupError(name string, err error, retrying bool) {
 	if e := s.reg.byName(name); e != nil {
 		e.mu.Lock()
-		e.warmErr = err
+		e.warmErr, e.warmRetrying = err, retrying && err != nil
 		e.mu.Unlock()
 	}
+}
+
+// WorkspaceActive reports whether the workspace is running. A workspace that
+// was deactivated (a duplicate team) is not, and its supervisor should stop.
+func (s *MCPServer) WorkspaceActive(name string) bool {
+	e := s.reg.byName(name)
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.active
 }
 
 // WorkspacesReady reports whether every configured workspace is ready.

@@ -337,7 +337,7 @@ func TestUnitWarmupErrorIsReportedAndCleared(t *testing.T) {
 		{Name: "pro", Provider: newFakeProvider("Procedure")},
 	}, "pro", zap.NewNop(), nil)
 
-	s.SetWarmupError("pro", errors.New("ratelimited"))
+	s.SetWarmupError("pro", errors.New("ratelimited"), true)
 	list, _ := callTool(t, s, ToolWorkspacesList, map[string]any{})
 	assert.Contains(t, list, "error: cache warm-up failed: ratelimited (retrying in the background)")
 
@@ -345,7 +345,7 @@ func TestUnitWarmupErrorIsReportedAndCleared(t *testing.T) {
 	assert.True(t, isErr)
 	assert.Equal(t, "workspace pro is unavailable: cache warm-up failed: ratelimited (retrying in the background)", text)
 
-	s.SetWarmupError("pro", nil)
+	s.SetWarmupError("pro", nil, false)
 	list, _ = callTool(t, s, ToolWorkspacesList, map[string]any{})
 	assert.Contains(t, list, ",starting")
 }

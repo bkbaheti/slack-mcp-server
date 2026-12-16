@@ -316,7 +316,7 @@ For each call the server decides in this order:
    - A channel ID (starts with `C`, `D` or `G`) is looked up in every workspace's channel cache. If exactly one workspace has it, that one is used.
    - A name (`#general`, `@user`) is looked up by name in every workspace. Exactly one match is used.
    - More than one match is an error: `channel X exists in hw and pro; pass workspace`.
-   - A workspace whose cache is not ready counts as no match; the lookup never waits.
+   - For read tools, a workspace whose cache is not ready counts as no match; the lookup never waits. Write tools are refused while any workspace is not ready (see below).
 3. Read tools only: `default_workspace`, if set.
 4. Otherwise an error: `pass workspace (one of: hw, pro)`.
 
@@ -337,7 +337,7 @@ One workspace failing does not stop the others, and the HTTP and SSE servers nev
 
 - A permanent Slack auth error (`invalid_auth`, `not_authed`, `token_revoked`, `token_expired`, `account_inactive` and the like) marks the workspace `error: <reason>`. It is not retried; fix the token and restart.
 - A transient error (network down, DNS, timeouts, HTTP 5xx, rate limits) is retried in the background with exponential backoff, starting at 2 seconds and capped at 5 minutes, until it works. This covers a service that starts at login before the network is up. While it retries, the status is `error: <reason> (retrying in the background)`. When a retry works, the workspace is used without a restart.
-- A failed cache warm-up is retried the same way. Until it works the status is `error: cache warm-up failed: <reason> (retrying in the background)`, and calls to that workspace fail with the same text. A later success clears it.
+- A failed cache warm-up is retried the same way, unless the error is a permanent auth error: then it is final, with status `error: cache warm-up failed: <reason>` and no retry text. A workspace that is dropped as a duplicate team stops warming up. Until it works the status is `error: cache warm-up failed: <reason> (retrying in the background)`, and calls to that workspace fail with the same text. A later success clears it.
 - If two entries authenticate to the same Slack team, the later one in the file is marked `error: duplicate of <name> (same team)`.
 - Calls routed to a workspace that is not usable return `workspace hw is unavailable: <reason>`.
 - With the `stdio` transport the server waits until every workspace is ready or has failed at least once, so a workspace that keeps retrying does not block it.

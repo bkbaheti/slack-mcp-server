@@ -24,6 +24,7 @@ type fakeSink struct {
 	mu          sync.Mutex
 	calls       []sinkCall
 	activateErr error
+	active      func() bool // nil: always active
 }
 
 func (f *fakeSink) record(c sinkCall) {
@@ -41,8 +42,15 @@ func (f *fakeSink) SetWorkspaceError(name string, err error, retrying bool) {
 	f.record(sinkCall{kind: "error", err: err, retrying: retrying})
 }
 
-func (f *fakeSink) SetWarmupError(name string, err error) {
-	f.record(sinkCall{kind: "warm", err: err})
+func (f *fakeSink) SetWarmupError(name string, err error, retrying bool) {
+	f.record(sinkCall{kind: "warm", err: err, retrying: retrying})
+}
+
+func (f *fakeSink) WorkspaceActive(name string) bool {
+	if f.active != nil {
+		return f.active()
+	}
+	return true
 }
 
 func (f *fakeSink) kinds() []string {
@@ -169,15 +177,15 @@ func TestUnitSupervisorSettlesOnFirstFailureWhileStillRetrying(t *testing.T) {
 }
 
 func TestUnitSupervisorWarmupRetriesAndClearsTheError(t *testing.T) {
-	errRate := errors.New("ratelimited")
+	errRate := slack.SlackErrorResponse{Err: "ratelimited"}
 	h := newHarness(nil, []error{errRate, errRate, nil})
 	settled := h.run(false)
 
 	assert.Equal(t, 3, h.warms)
 	assert.Equal(t, []time.Duration{2 * time.Second, 4 * time.Second}, h.sleeps, "same backoff policy")
 	require.Equal(t, []string{"activate", "warm", "warm", "warm"}, h.sink.kinds())
-	assert.ErrorIs(t, h.sink.calls[1].err, errRate)
-	assert.ErrorIs(t, h.sink.calls[2].err, errRate)
+	assert.Equal(t, error(errRate), h.sink.calls[1].err)
+	assert.Equal(t, error(errRate), h.sink.calls[2].err)
 	assert.NoError(t, h.sink.calls[3].err, "a later success clears the error")
 	assert.Equal(t, 1, settled)
 }
@@ -214,4 +222,37 @@ func TestUnitDropWorkspacesListTool(t *testing.T) {
 	assert.Equal(t, []string{"channels_list", "users_search"}, dropWorkspacesListTool(in, true, zap.NewNop()))
 	assert.Equal(t, []string{"channels_list", "users_search"}, dropWorkspacesListTool(in, false, zap.NewNop()))
 	assert.Empty(t, dropWorkspacesListTool(nil, true, zap.NewNop()))
+}
+
+func TestUnitSupervisorPermanentWarmupErrorIsNotRetried(t *testing.T) {
+	h := newHarness(nil, []error{slack.SlackErrorResponse{Err: "invalid_auth"}})
+	settled := h.run(false)
+
+	assert.Equal(t, 1, h.warms)
+	assert.Empty(t, h.sleeps, "no retry")
+	require.Equal(t, []string{"activate", "warm"}, h.sink.kinds())
+	assert.False(t, h.sink.calls[1].retrying, "final error")
+	assert.Equal(t, 1, settled)
+
+	// A transient warm-up error is marked as retried.
+	h = newHarness(nil, []error{errNetwork, nil})
+	h.run(false)
+	assert.True(t, h.sink.calls[1].retrying)
+}
+
+func TestUnitSupervisorStopsWarmupOnceDeactivated(t *testing.T) {
+	h := newHarness(nil, []error{errNetwork})
+	// Active for the first attempt, deactivated (duplicate team) afterwards.
+	checks := 0
+	h.sink.active = func() bool { checks++; return checks == 1 }
+	settled := h.run(false)
+
+	assert.Equal(t, 1, h.warms, "no attempt after deactivation")
+	assert.Equal(t, 1, settled)
+
+	// Deactivated before the first attempt: nothing runs at all.
+	h = newHarness(nil, nil)
+	h.sink.active = func() bool { return false }
+	h.run(false)
+	assert.Equal(t, 0, h.warms)
 }

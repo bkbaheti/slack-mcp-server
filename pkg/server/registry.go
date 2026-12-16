@@ -177,7 +177,7 @@ func (r *registry) activate(e *wsEntry, p *provider.ApiProvider) error {
 	hs := newHandlerSet(p, r.logger)
 	e.mu.Lock()
 	e.active = true
-	e.err, e.retrying, e.warmErr = nil, false, nil
+	e.err, e.retrying, e.warmErr, e.warmRetrying = nil, false, nil, false
 	e.channels = p.ProvideChannelsMaps
 	e.ready = func() bool { ok, _ := p.IsReady(); return ok }
 	e.handlers, e.prov = hs, p

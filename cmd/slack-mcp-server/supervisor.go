@@ -15,7 +15,9 @@ import (
 type workspaceSink interface {
 	ActivateWorkspace(name string, p *provider.ApiProvider) error
 	SetWorkspaceError(name string, err error, retrying bool)
-	SetWarmupError(name string, err error)
+	SetWarmupError(name string, err error, retrying bool)
+	// WorkspaceActive is false once the workspace was deactivated (duplicate team).
+	WorkspaceActive(name string) bool
 }
 
 // retryPolicy is an exponential backoff: base, 2*base, 4*base ... up to max.
@@ -116,12 +118,27 @@ func (sv *supervisor) start(ctx context.Context, w provider.WorkspaceConfig, log
 // warm-up error current for workspaces_list and for routed calls.
 func (sv *supervisor) warmUp(ctx context.Context, name string, p *provider.ApiProvider, logger *zap.Logger, settle func()) {
 	for attempt := 0; ; attempt++ {
+		if !sv.sink.WorkspaceActive(name) {
+			logger.Info("Workspace was deactivated, stopping its warm-up",
+				zap.String("context", "console"),
+			)
+			return
+		}
+
 		err := sv.warm(ctx, p)
-		sv.sink.SetWarmupError(name, err)
+		transient := err == nil || provider.IsTransientStartError(err)
+		sv.sink.SetWarmupError(name, err, transient)
 		settle()
 		if err == nil {
 			logger.Info("Workspace is fully ready",
 				zap.String("context", "console"),
+			)
+			return
+		}
+		if !transient {
+			logger.Error("Cache warm-up failed and will not be retried, the other workspaces keep running",
+				zap.String("context", "console"),
+				zap.Error(err),
 			)
 			return
 		}
