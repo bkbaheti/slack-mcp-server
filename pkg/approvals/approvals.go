@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -69,10 +70,30 @@ func DefaultPath() (string, error) {
 	return filepath.Join(home, ".config", "slack-mcp", "approvals.json"), nil
 }
 
+// ResolvePath returns the approvals file to use: configured (the value of
+// SLACK_MCP_APPROVALS_FILE, with a leading ~ expanded) or the default.
+func ResolvePath(configured string) (string, error) {
+	configured = strings.TrimSpace(configured)
+	if configured == "" {
+		return DefaultPath()
+	}
+	if configured == "~" || strings.HasPrefix(configured, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot expand ~ in the approvals file path: %w", err)
+		}
+		return filepath.Join(home, strings.TrimPrefix(configured, "~")), nil
+	}
+	return filepath.Clean(configured), nil
+}
+
 // Path returns the file the store uses.
 func (s *Store) Path() string { return s.path }
 
 func (s *Store) load() (*File, error) {
+	if s.path == "" {
+		return nil, errors.New("no approvals file is configured")
+	}
 	raw, err := os.ReadFile(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return &File{Version: FileVersion, Projects: map[string]*Project{}}, nil

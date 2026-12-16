@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/gocarina/gocsv"
+	"github.com/korotovsky/slack-mcp-server/pkg/approvals"
 	"github.com/korotovsky/slack-mcp-server/pkg/handler"
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 	"github.com/korotovsky/slack-mcp-server/pkg/text"
@@ -41,6 +43,7 @@ type handlerSet struct {
 	chans *handler.ChannelsHandler
 	ugs   *handler.UsergroupsHandler
 	saved *handler.SavedHandler // nil unless the token supports saved items
+	files *handler.FilesHandler
 }
 
 // handlerPicker selects one handler method of a workspace's handlerSet.
@@ -67,6 +70,10 @@ func bindChannels(m toolMethod[*handler.ChannelsHandler]) handlerPicker {
 
 func bindUsergroups(m toolMethod[*handler.UsergroupsHandler]) handlerPicker {
 	return bindMethod(func(hs *handlerSet) *handler.UsergroupsHandler { return hs.ugs }, m)
+}
+
+func bindFiles(m toolMethod[*handler.FilesHandler]) handlerPicker {
+	return bindMethod(func(hs *handlerSet) *handler.FilesHandler { return hs.files }, m)
 }
 
 func bindSaved(m toolMethod[*handler.SavedHandler]) handlerPicker {
@@ -97,6 +104,10 @@ type registry struct {
 	router      *router
 	defaultName string
 
+	// approvals and ui serve the upload tool of every workspace.
+	approvals *approvals.Store
+	ui        handler.UploadInteractor
+
 	// actMu serialises activations, so the duplicate-team rule is decided
 	// the same way whatever order the workspaces come up in.
 	actMu sync.Mutex
@@ -104,6 +115,8 @@ type registry struct {
 
 func newRegistry(s *server.MCPServer, workspaces []Workspace, defaultName string, multi bool, logger *zap.Logger) *registry {
 	reg := &registry{s: s, logger: logger, multi: multi, defaultName: defaultName}
+	reg.ui = newSessionInteractor(s)
+	reg.approvals = newApprovalsStore(logger)
 
 	for i, w := range workspaces {
 		kind := tokenKind{bot: w.Tokens.IsBotToken(), oauth: w.Tokens.IsOAuth()}
@@ -126,12 +139,26 @@ func newRegistry(s *server.MCPServer, workspaces []Workspace, defaultName string
 	return reg
 }
 
-func newHandlerSet(p *provider.ApiProvider, logger *zap.Logger) *handlerSet {
-	hs := &handlerSet{
-		conv:  handler.NewConversationsHandler(p, logger),
-		chans: handler.NewChannelsHandler(p, logger),
-		ugs:   handler.NewUsergroupsHandler(p, logger),
+// newApprovalsStore opens the approvals file named by SLACK_MCP_APPROVALS_FILE
+// (default ~/.config/slack-mcp/approvals.json). If the path cannot be worked
+// out the store has no path, and every approval check fails closed.
+func newApprovalsStore(logger *zap.Logger) *approvals.Store {
+	path, err := approvals.ResolvePath(os.Getenv("SLACK_MCP_APPROVALS_FILE"))
+	if err != nil {
+		logger.Error("cannot work out the approvals file path", zap.Error(err))
+		return approvals.New("")
 	}
+	return approvals.New(path)
+}
+
+func (r *registry) newHandlerSet(p *provider.ApiProvider) *handlerSet {
+	hs := &handlerSet{
+		conv:  handler.NewConversationsHandler(p, r.logger),
+		chans: handler.NewChannelsHandler(p, r.logger),
+		ugs:   handler.NewUsergroupsHandler(p, r.logger),
+	}
+	hs.files = handler.NewFilesHandler(p, r.logger, hs.conv, r.approvals, r.ui)
+	logger := r.logger
 	if requireBrowserToken(tokenKind{bot: p.IsBotToken(), oauth: p.IsOAuth()}) {
 		hs.saved = handler.NewSavedHandler(p, logger, hs.conv)
 	}
@@ -174,7 +201,7 @@ func (r *registry) activate(e *wsEntry, p *provider.ApiProvider) error {
 		}
 	}
 
-	hs := newHandlerSet(p, r.logger)
+	hs := r.newHandlerSet(p)
 	e.mu.Lock()
 	e.active = true
 	e.err, e.retrying, e.warmErr, e.warmRetrying = nil, false, nil, false

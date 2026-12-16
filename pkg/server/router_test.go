@@ -288,7 +288,7 @@ func TestUnitRouterRouteCallsTheChosenWorkspace(t *testing.T) {
 
 func TestUnitWriteToolsList(t *testing.T) {
 	for _, name := range []string{
-		ToolConversationsAddMessage, ToolReactionsAdd, ToolReactionsRemove, ToolConversationsMark,
+		ToolConversationsAddMessage, ToolFilesUpload, ToolReactionsAdd, ToolReactionsRemove, ToolConversationsMark,
 		ToolConversationsJoin, ToolConversationsLeave, ToolUsergroupsCreate, ToolUsergroupsUpdate,
 		ToolUsergroupsUsersUpdate, ToolUsergroupsMe, ToolSavedUpdate, ToolSavedClearCompleted,
 	} {
