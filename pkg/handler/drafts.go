@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,22 +18,29 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/korotovsky/slack-mcp-server/pkg/approvals"
+	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 	"github.com/mark3labs/mcp-go/mcp"
 	"go.uber.org/zap"
 )
 
-// Slack drafts (drafts.create, drafts.list, drafts.delete) are only served to a
-// browser session token (xoxc + "d" cookie); OAuth tokens get
-// not_allowed_token_type. The session comes from SLACK_MCP_XOXC_TOKEN and
-// SLACK_MCP_XOXD_TOKEN when the server runs with browser tokens, otherwise from
-// the command named in SLACK_MCP_SESSION_CREDS_COMMAND, which must print
-// {"xoxc": "...", "d": "..."} on stdout. The session is kept in memory only and
-// never logged.
+// Slack drafts (drafts.create, drafts.list, drafts.delete) are client APIs:
+// they are only served to a browser session token (xoxc + "d" cookie); OAuth
+// tokens get not_allowed_token_type. The session is the workspace's own
+// xoxc/xoxd pair when it has one (even if an xoxp token is the one the server
+// authenticates with), otherwise the one printed by the command named in
+// SLACK_MCP_SESSION_CREDS_COMMAND, which must print {"xoxc": "...", "d": "..."}
+// on stdout. The session is kept in memory only and never logged.
 //
 // Attached files are uploaded with the same session and no channel, so they
 // stay private until the user sends the draft.
 
-const draftsAPIBase = "https://slack.com/api/"
+const defaultDraftsAPIBase = "https://slack.com/api/"
+
+const (
+	envDraftsTool         = "SLACK_MCP_DRAFTS_TOOL"
+	errDraftsAttachDenied = "The user denied attaching these files. Do not retry it."
+)
 
 type sessionCreds struct {
 	Xoxc  string `json:"xoxc"`
@@ -42,24 +48,43 @@ type sessionCreds struct {
 	Error string `json:"error"`
 }
 
-var (
+// DraftsHandler serves the drafts tools of one workspace.
+type DraftsHandler struct {
+	apiProvider *provider.ApiProvider
+	logger      *zap.Logger
+	conv        *ConversationsHandler
+	store       *approvals.Store
+	ui          UploadInteractor
+	teamInfo    teamLookup
+
+	// apiBase is the Slack API URL (with trailing slash); tests point it at a fake.
+	apiBase string
+
 	sessionMu     sync.Mutex
 	cachedSession *sessionCreds
-)
+	fromCommand   bool
+}
 
-func loadSession(ctx context.Context, refresh bool) (*sessionCreds, error) {
-	sessionMu.Lock()
-	defer sessionMu.Unlock()
-	if cachedSession != nil && !refresh {
-		return cachedSession, nil
+// NewDraftsHandler builds the drafts handler. conv resolves channel names;
+// store and ui serve the approval of local attachments and are shared by all
+// workspaces.
+func NewDraftsHandler(p *provider.ApiProvider, logger *zap.Logger, conv *ConversationsHandler, store *approvals.Store, ui UploadInteractor) *DraftsHandler {
+	return &DraftsHandler{apiProvider: p, logger: logger, conv: conv, store: store, ui: ui, apiBase: defaultDraftsAPIBase}
+}
+
+func (dh *DraftsHandler) loadSession(ctx context.Context, refresh bool) (*sessionCreds, error) {
+	dh.sessionMu.Lock()
+	defer dh.sessionMu.Unlock()
+	if dh.cachedSession != nil && !refresh {
+		return dh.cachedSession, nil
 	}
-	if xoxc, xoxd := os.Getenv("SLACK_MCP_XOXC_TOKEN"), os.Getenv("SLACK_MCP_XOXD_TOKEN"); strings.HasPrefix(xoxc, "xoxc-") && xoxd != "" {
-		cachedSession = &sessionCreds{Xoxc: xoxc, D: xoxd}
-		return cachedSession, nil
+	if xoxc, xoxd := dh.apiProvider.BrowserSession(); strings.HasPrefix(xoxc, "xoxc-") && xoxd != "" {
+		dh.cachedSession, dh.fromCommand = &sessionCreds{Xoxc: xoxc, D: xoxd}, false
+		return dh.cachedSession, nil
 	}
 	command := strings.TrimSpace(os.Getenv("SLACK_MCP_SESSION_CREDS_COMMAND"))
 	if command == "" {
-		return nil, errors.New("drafts need a browser session: run with SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN, or set SLACK_MCP_SESSION_CREDS_COMMAND")
+		return nil, errors.New("drafts need a browser session: configure SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN (or xoxc_token and xoxd_token for this workspace), or set SLACK_MCP_SESSION_CREDS_COMMAND")
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
@@ -77,13 +102,13 @@ func loadSession(ctx context.Context, refresh bool) (*sessionCreds, error) {
 	if !strings.HasPrefix(creds.Xoxc, "xoxc-") || creds.D == "" {
 		return nil, errors.New("session credentials command returned no usable session")
 	}
-	cachedSession = &creds
-	return cachedSession, nil
+	dh.cachedSession, dh.fromCommand = &creds, true
+	return dh.cachedSession, nil
 }
 
-func sessionAPICall(ctx context.Context, method string, form url.Values) (map[string]any, error) {
+func (dh *DraftsHandler) sessionAPICall(ctx context.Context, method string, form url.Values) (map[string]any, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		creds, err := loadSession(ctx, attempt > 0)
+		creds, err := dh.loadSession(ctx, attempt > 0)
 		if err != nil {
 			return nil, err
 		}
@@ -92,7 +117,7 @@ func sessionAPICall(ctx context.Context, method string, form url.Values) (map[st
 			body[key] = values
 		}
 		body.Set("token", creds.Xoxc)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, draftsAPIBase+method, strings.NewReader(body.Encode()))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, dh.apiBase+method, strings.NewReader(body.Encode()))
 		if err != nil {
 			return nil, err
 		}
@@ -115,7 +140,10 @@ func sessionAPICall(ctx context.Context, method string, form url.Values) (map[st
 			return result, nil
 		}
 		slackErr, _ := result["error"].(string)
-		if attempt == 0 && (slackErr == "invalid_auth" || slackErr == "not_authed" || slackErr == "token_revoked") {
+		dh.sessionMu.Lock()
+		canRefresh := dh.fromCommand
+		dh.sessionMu.Unlock()
+		if attempt == 0 && canRefresh && (slackErr == "invalid_auth" || slackErr == "not_authed" || slackErr == "token_revoked") {
 			continue // the desktop session rotated; read it again once
 		}
 		return nil, fmt.Errorf("%s failed: %s", method, slackErr)
@@ -123,12 +151,12 @@ func sessionAPICall(ctx context.Context, method string, form url.Values) (map[st
 	return nil, fmt.Errorf("%s failed: session rejected", method)
 }
 
-// uploadFilePrivately uploads a file with no channel, so it is not shared until
-// a draft that references it is sent.
-func uploadFilePrivately(ctx context.Context, name string, content []byte) (string, error) {
-	ticket, err := sessionAPICall(ctx, "files.getUploadURLExternal", url.Values{
+// uploadFilePrivately uploads exactly size bytes of f with no channel, so the
+// file is not shared until a draft that references it is sent.
+func (dh *DraftsHandler) uploadFilePrivately(ctx context.Context, name string, f *os.File, size int64) (string, error) {
+	ticket, err := dh.sessionAPICall(ctx, "files.getUploadURLExternal", url.Values{
 		"filename": {name},
-		"length":   {strconv.Itoa(len(content))},
+		"length":   {strconv.FormatInt(size, 10)},
 	})
 	if err != nil {
 		return "", err
@@ -138,10 +166,12 @@ func uploadFilePrivately(ctx context.Context, name string, content []byte) (stri
 	if uploadURL == "" || fileID == "" {
 		return "", errors.New("files.getUploadURLExternal returned no upload URL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(content))
+	// Exactly the size that was checked and approved, even if the file grows.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, io.NewSectionReader(f, 0, size))
 	if err != nil {
 		return "", err
 	}
+	req.ContentLength = size
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("uploading %s: %w", name, err)
@@ -152,7 +182,7 @@ func uploadFilePrivately(ctx context.Context, name string, content []byte) (stri
 		return "", fmt.Errorf("uploading %s: HTTP %d", name, resp.StatusCode)
 	}
 	files, _ := json.Marshal([]map[string]string{{"id": fileID, "title": name}})
-	if _, err := sessionAPICall(ctx, "files.completeUploadExternal", url.Values{"files": {string(files)}}); err != nil {
+	if _, err := dh.sessionAPICall(ctx, "files.completeUploadExternal", url.Values{"files": {string(files)}}); err != nil {
 		return "", err
 	}
 	return fileID, nil
@@ -300,14 +330,14 @@ func richTextPreview(blocks any, limit int) string {
 // ---------- tool handlers ----------
 
 func draftsToolConfig() (string, error) {
-	config := os.Getenv("SLACK_MCP_DRAFTS_TOOL")
+	config := normaliseToolConfig(os.Getenv(envDraftsTool))
 	if config == "" {
 		for _, name := range strings.Split(os.Getenv("SLACK_MCP_ENABLED_TOOLS"), ",") {
 			if strings.HasPrefix(strings.TrimSpace(name), "drafts_") {
 				return "true", nil
 			}
 		}
-		return "", errors.New("draft tools are disabled; set SLACK_MCP_DRAFTS_TOOL to true or to a comma-separated channel allowlist")
+		return "", errors.New("draft tools are disabled; set SLACK_MCP_DRAFTS_TOOL to true, 1, or a comma separated list of channels (prefix the first with ! to block them)")
 	}
 	return config, nil
 }
@@ -324,7 +354,7 @@ func splitList(value string) []string {
 
 // DraftsCreateHandler saves an unsent draft (text plus optional private file
 // uploads) for the signed-in user. Nothing is posted.
-func (ch *ConversationsHandler) DraftsCreateHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (dh *DraftsHandler) DraftsCreateHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	config, err := draftsToolConfig()
 	if err != nil {
 		return nil, err
@@ -333,7 +363,7 @@ func (ch *ConversationsHandler) DraftsCreateHandler(ctx context.Context, request
 	if channel == "" {
 		return nil, errors.New("channel_id is required")
 	}
-	if channel, err = ch.resolveChannelID(ctx, channel); err != nil {
+	if channel, err = dh.conv.resolveChannelID(ctx, channel); err != nil {
 		return nil, err
 	}
 	if !isChannelAllowedForConfig(channel, config) {
@@ -343,15 +373,31 @@ func (ch *ConversationsHandler) DraftsCreateHandler(ctx context.Context, request
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("text is required")
 	}
-	threadTS := strings.TrimSpace(request.GetString("thread_ts", ""))
-	if threadTS != "" && !strings.Contains(threadTS, ".") {
-		return nil, errors.New("thread_ts must be a valid timestamp in format 1234567890.123456")
+	threadTS, err := parseTimestampArg(request, "thread_ts")
+	if err != nil {
+		return nil, err
 	}
+	broadcast, err := parseReplyBroadcastArg(request, threadTS)
+	if err != nil {
+		return nil, err
+	}
+
+	// Check every local file before anything else: a refused file stops the
+	// call before the dialog, the draft list or any upload.
+	guard, err := newUploadGuard()
+	if err != nil {
+		return nil, err
+	}
+	files, err := openDraftFiles(guard, splitList(request.GetString("file_paths", "")))
+	if err != nil {
+		return nil, err
+	}
+	defer closeDraftFiles(files)
 
 	// Slack keeps one unsent draft per channel (attached_draft_exists). Check
 	// before uploading anything, and replace only the draft named explicitly.
 	replaceID := strings.TrimSpace(request.GetString("replace_draft_id", ""))
-	existing, err := listActiveDrafts(ctx)
+	existing, err := dh.listActiveDrafts(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -373,51 +419,38 @@ func (ch *ConversationsHandler) DraftsCreateHandler(ctx context.Context, request
 		return nil, fmt.Errorf("replace_draft_id %q is not an unsent draft in channel %s", replaceID, channel)
 	}
 
-	paths := splitList(request.GetString("file_paths", ""))
+	// Local files need the user's approval, unless every one is already approved.
+	if err := dh.authoriseFiles(ctx, files, channel, guard); err != nil {
+		return nil, err
+	}
+
 	fileIDs := splitList(request.GetString("file_ids", ""))
 	type uploaded struct {
 		ID   string `json:"file_id"`
 		Name string `json:"filename"`
-		Size int    `json:"size"`
+		Size int64  `json:"size"`
 	}
 	var uploads []uploaded
-	for _, path := range paths {
-		if !filepath.IsAbs(path) {
-			return nil, fmt.Errorf("file path %q must be absolute", path)
-		}
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil, fmt.Errorf("file %q: %w", path, err)
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("file %q is not a regular file", path)
-		}
-		if info.Size() == 0 || info.Size() > maxFileSizeBytes {
-			return nil, fmt.Errorf("file %q must be between 1 byte and %d bytes", path, maxFileSizeBytes)
-		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("reading %q: %w", path, err)
-		}
-		name := filepath.Base(path)
-		fileID, err := uploadFilePrivately(ctx, name, content)
+	for _, f := range files {
+		name := filepath.Base(f.resolved)
+		fileID, err := dh.uploadFilePrivately(ctx, name, f.file, f.size)
 		if err != nil {
 			return nil, fmt.Errorf("uploading %q: %w", name, err)
 		}
-		uploads = append(uploads, uploaded{ID: fileID, Name: name, Size: len(content)})
+		uploads = append(uploads, uploaded{ID: fileID, Name: name, Size: f.size})
 		fileIDs = append(fileIDs, fileID)
 	}
 
 	// Check every attachment before touching the existing draft, so a failed
 	// create never leaves the channel without its draft.
 	for _, id := range fileIDs {
-		if _, err := sessionAPICall(ctx, "files.info", url.Values{"file": {id}}); err != nil {
+		if _, err := dh.sessionAPICall(ctx, "files.info", url.Values{"file": {id}}); err != nil {
 			return nil, fmt.Errorf("file %s is not available (%v); nothing was changed", id, err)
 		}
 	}
 
 	if replace != nil {
-		if err := deleteDraft(ctx, replaceID); err != nil {
+		if err := dh.deleteDraft(ctx, replaceID); err != nil {
 			return nil, fmt.Errorf("replacing draft %s: %w (uploaded file IDs, reusable via file_ids: %s)", replaceID, err, strings.Join(fileIDs, ","))
 		}
 	}
@@ -425,7 +458,7 @@ func (ch *ConversationsHandler) DraftsCreateHandler(ctx context.Context, request
 	destination := map[string]any{"channel_id": channel}
 	if threadTS != "" {
 		destination["thread_ts"] = threadTS
-		destination["broadcast"] = request.GetBool("broadcast", false)
+		destination["broadcast"] = broadcast
 	}
 	blocksJSON, _ := json.Marshal(markdownToRichText(text))
 	if fileIDs == nil {
@@ -434,7 +467,7 @@ func (ch *ConversationsHandler) DraftsCreateHandler(ctx context.Context, request
 	fileIDsJSON, _ := json.Marshal(fileIDs)
 	destinationsJSON, _ := json.Marshal([]map[string]any{destination})
 
-	result, err := sessionAPICall(ctx, "drafts.create", url.Values{
+	result, err := dh.sessionAPICall(ctx, "drafts.create", url.Values{
 		"client_msg_id":    {uuid.NewString()},
 		"blocks":           {string(blocksJSON)},
 		"file_ids":         {string(fileIDsJSON)},
@@ -443,7 +476,7 @@ func (ch *ConversationsHandler) DraftsCreateHandler(ctx context.Context, request
 		"date_scheduled":   {"0"},
 	})
 	if err != nil {
-		ch.logger.Error("drafts.create failed", zap.String("channel", channel), zap.Error(err))
+		dh.logger.Error("drafts.create failed", zap.String("channel", channel), zap.Error(err))
 		if len(fileIDs) > 0 {
 			return nil, fmt.Errorf("%w (file IDs, reusable via file_ids: %s)", err, strings.Join(fileIDs, ","))
 		}
@@ -466,8 +499,8 @@ func (ch *ConversationsHandler) DraftsCreateHandler(ctx context.Context, request
 	return mcp.NewToolResultText(string(out)), nil
 }
 
-func listActiveDrafts(ctx context.Context) ([]map[string]any, error) {
-	result, err := sessionAPICall(ctx, "drafts.list", url.Values{"is_active": {"true"}})
+func (dh *DraftsHandler) listActiveDrafts(ctx context.Context) ([]map[string]any, error) {
+	result, err := dh.sessionAPICall(ctx, "drafts.list", url.Values{"is_active": {"true"}})
 	if err != nil {
 		return nil, err
 	}
@@ -494,11 +527,11 @@ func draftDestination(draft map[string]any) (channelID, threadTS string) {
 	return channelID, threadTS
 }
 
-func deleteDraft(ctx context.Context, draftID string) error {
+func (dh *DraftsHandler) deleteDraft(ctx context.Context, draftID string) error {
 	// Slack rejects deletes whose client timestamp is older than the draft's
 	// last update (draft_has_conflict), so send the current time.
 	now := strconv.FormatFloat(float64(time.Now().UnixMicro())/1e6, 'f', 6, 64)
-	_, err := sessionAPICall(ctx, "drafts.delete", url.Values{
+	_, err := dh.sessionAPICall(ctx, "drafts.delete", url.Values{
 		"draft_id":               {draftID},
 		"client_last_updated_ts": {now},
 	})
@@ -506,18 +539,18 @@ func deleteDraft(ctx context.Context, draftID string) error {
 }
 
 // DraftsListHandler lists the signed-in user's unsent drafts.
-func (ch *ConversationsHandler) DraftsListHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (dh *DraftsHandler) DraftsListHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if _, err := draftsToolConfig(); err != nil {
 		return nil, err
 	}
 	filter := strings.TrimSpace(request.GetString("channel_id", ""))
 	if filter != "" {
 		var err error
-		if filter, err = ch.resolveChannelID(ctx, filter); err != nil {
+		if filter, err = dh.conv.resolveChannelID(ctx, filter); err != nil {
 			return nil, err
 		}
 	}
-	drafts, err := listActiveDrafts(ctx)
+	drafts, err := dh.listActiveDrafts(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +583,7 @@ func (ch *ConversationsHandler) DraftsListHandler(ctx context.Context, request m
 }
 
 // DraftsDeleteHandler deletes one unsent draft. Files attached to it are kept.
-func (ch *ConversationsHandler) DraftsDeleteHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func (dh *DraftsHandler) DraftsDeleteHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if _, err := draftsToolConfig(); err != nil {
 		return nil, err
 	}
@@ -558,7 +591,7 @@ func (ch *ConversationsHandler) DraftsDeleteHandler(ctx context.Context, request
 	if !strings.HasPrefix(draftID, "Dr") {
 		return nil, errors.New("draft_id is required (from drafts_list)")
 	}
-	if err := deleteDraft(ctx, draftID); err != nil {
+	if err := dh.deleteDraft(ctx, draftID); err != nil {
 		return nil, err
 	}
 	out, _ := json.Marshal(map[string]any{"draft_id": draftID, "deleted": true})

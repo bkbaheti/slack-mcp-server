@@ -288,6 +288,9 @@ type MCPSlackClient struct {
 }
 
 type ApiProvider struct {
+	// browserXoxc and browserXoxd are set by NewFromTokens only.
+	browserXoxc, browserXoxd string
+
 	transport string
 	client    SlackAPI
 	logger    *zap.Logger
@@ -737,7 +740,12 @@ func NewFromTokens(transport string, tokens Tokens, opts Options, logger *zap.Lo
 		}
 	}
 
-	return newWithAuth(transport, authProvider, opts, tokens.IsDemo() && opts.AllowDemo, logger)
+	ap, err := newWithAuth(transport, authProvider, opts, tokens.IsDemo() && opts.AllowDemo, logger)
+	if err != nil {
+		return nil, err
+	}
+	ap.browserXoxc, ap.browserXoxd = tokens.Xoxc, tokens.Xoxd
+	return ap, nil
 }
 
 func newWithAuth(transport string, authProvider auth.ValueAuth, opts Options, demo bool, logger *zap.Logger) (*ApiProvider, error) {
@@ -1630,6 +1638,14 @@ func (ap *ApiProvider) ServerTransport() string {
 
 func (ap *ApiProvider) Slack() SlackAPI {
 	return ap.client
+}
+
+// BrowserSession returns the xoxc token and xoxd cookie configured for this
+// workspace, or empty strings. They are kept even when an xoxp or xoxb token
+// is the one the provider authenticates with, because Slack's client-only
+// APIs (drafts) accept nothing but a browser session.
+func (ap *ApiProvider) BrowserSession() (xoxc, xoxd string) {
+	return ap.browserXoxc, ap.browserXoxd
 }
 
 func (ap *ApiProvider) IsBotToken() bool {

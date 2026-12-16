@@ -152,7 +152,7 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 	)
 
 	reg := newRegistry(s, workspaces, defaultWorkspace, multi, logger)
-	conv, chans, ugs, saved, files, msgs := bindConversations, bindChannels, bindUsergroups, bindSaved, bindFiles, bindMessages
+	conv, chans, ugs, saved, files, msgs, drafts := bindConversations, bindChannels, bindUsergroups, bindSaved, bindFiles, bindMessages, bindDrafts
 
 	// workspaces_list is always there in multi-workspace mode: it is how a
 	// client finds out which workspaces are up.
@@ -161,36 +161,36 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 	}
 
 	if shouldAddTool(ToolDraftsCreate, enabledTools, "SLACK_MCP_DRAFTS_TOOL") {
-		s.AddTool(mcp.NewTool(ToolDraftsCreate,
+		reg.add(mcp.NewTool(ToolDraftsCreate,
 			mcp.WithDescription("Save an UNSENT draft in a Slack channel, DM or thread, for the user to review and send from Slack's Drafts & sent. Nothing is posted. Optional local files are uploaded privately (shared only when the user sends the draft). Text accepts paragraphs, '- ' bullets (indent nested bullets by two spaces), **bold**, `code` and [text](url) links. Needs a browser session (SLACK_MCP_XOXC_TOKEN/SLACK_MCP_XOXD_TOKEN or SLACK_MCP_SESSION_CREDS_COMMAND)."),
 			mcp.WithTitleAnnotation("Create Draft"),
 			mcp.WithDestructiveHintAnnotation(false),
 			mcp.WithString("channel_id", mcp.Required(), mcp.Description("Channel or DM ID, or a resolvable name such as #general or @username_dm.")),
 			mcp.WithString("text", mcp.Required(), mcp.Description("Draft text in the markdown subset described above.")),
-			mcp.WithString("thread_ts", mcp.Description("Optional parent message timestamp to draft a thread reply.")),
-			mcp.WithBoolean("broadcast", mcp.Description("For thread replies: also send to the channel when the user sends it. Default false.")),
-			mcp.WithString("file_paths", mcp.Description("Optional comma-separated absolute paths of local files to attach (5 MB max each). Uploaded privately.")),
+			mcp.WithString("thread_ts", mcp.Description("Optional parent message timestamp in format 1234567890.123456 to draft a thread reply.")),
+			mcp.WithBoolean("reply_broadcast", mcp.Description("For thread replies only (needs thread_ts): also send to the channel when the user sends it. Default false.")),
+			mcp.WithString("file_paths", mcp.Description("Optional comma-separated absolute paths of local files to attach. Uploaded privately. Sensitive files (.env, keys, protected folders) are refused, and the user approves each file location in the session.")),
 			mcp.WithString("file_ids", mcp.Description("Optional comma-separated IDs of files already in Slack to attach.")),
 			mcp.WithString("replace_draft_id", mcp.Description("Slack keeps one unsent draft per channel. To replace the existing one, pass its ID from drafts_list; it is deleted before the new draft is saved.")),
-		), conversationsHandler.DraftsCreateHandler)
+		), drafts((*handler.DraftsHandler).DraftsCreateHandler))
 	}
 
 	if shouldAddTool(ToolDraftsList, enabledTools, "SLACK_MCP_DRAFTS_TOOL") {
-		s.AddTool(mcp.NewTool(ToolDraftsList,
+		reg.add(mcp.NewTool(ToolDraftsList,
 			mcp.WithDescription("List the user's unsent Slack drafts (ID, channel, thread, text preview, attached file IDs). Needs a browser session."),
 			mcp.WithTitleAnnotation("List Drafts"),
 			mcp.WithReadOnlyHintAnnotation(true),
 			mcp.WithString("channel_id", mcp.Description("Optional channel or DM ID (or #name) to filter on.")),
-		), conversationsHandler.DraftsListHandler)
+		), drafts((*handler.DraftsHandler).DraftsListHandler))
 	}
 
 	if shouldAddTool(ToolDraftsDelete, enabledTools, "SLACK_MCP_DRAFTS_TOOL") {
-		s.AddTool(mcp.NewTool(ToolDraftsDelete,
+		reg.add(mcp.NewTool(ToolDraftsDelete,
 			mcp.WithDescription("Delete one unsent Slack draft by ID (from drafts_list). Files attached to it are kept. Cannot be undone."),
 			mcp.WithTitleAnnotation("Delete Draft"),
 			mcp.WithDestructiveHintAnnotation(true),
 			mcp.WithString("draft_id", mcp.Required(), mcp.Description("Draft ID such as Dr0123ABCD, from drafts_list.")),
-		), conversationsHandler.DraftsDeleteHandler)
+		), drafts((*handler.DraftsHandler).DraftsDeleteHandler))
 	}
 
 	if shouldAddTool(ToolConversationsHistory, enabledTools, "") {

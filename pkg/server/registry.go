@@ -39,12 +39,13 @@ type Workspace struct {
 
 // handlerSet is the handlers of one workspace. Each keeps its own provider.
 type handlerSet struct {
-	conv  *handler.ConversationsHandler
-	chans *handler.ChannelsHandler
-	ugs   *handler.UsergroupsHandler
-	saved *handler.SavedHandler // nil unless the token supports saved items
-	files *handler.FilesHandler
-	msgs  *handler.MessagesHandler
+	conv   *handler.ConversationsHandler
+	chans  *handler.ChannelsHandler
+	ugs    *handler.UsergroupsHandler
+	saved  *handler.SavedHandler // nil unless the token supports saved items
+	files  *handler.FilesHandler
+	msgs   *handler.MessagesHandler
+	drafts *handler.DraftsHandler
 }
 
 // handlerPicker selects one handler method of a workspace's handlerSet.
@@ -79,6 +80,10 @@ func bindFiles(m toolMethod[*handler.FilesHandler]) handlerPicker {
 
 func bindMessages(m toolMethod[*handler.MessagesHandler]) handlerPicker {
 	return bindMethod(func(hs *handlerSet) *handler.MessagesHandler { return hs.msgs }, m)
+}
+
+func bindDrafts(m toolMethod[*handler.DraftsHandler]) handlerPicker {
+	return bindMethod(func(hs *handlerSet) *handler.DraftsHandler { return hs.drafts }, m)
 }
 
 func bindSaved(m toolMethod[*handler.SavedHandler]) handlerPicker {
@@ -164,6 +169,7 @@ func (r *registry) newHandlerSet(p *provider.ApiProvider) *handlerSet {
 	}
 	hs.files = handler.NewFilesHandler(p, r.logger, hs.conv, r.approvals, r.ui)
 	hs.msgs = handler.NewMessagesHandler(p, r.logger, hs.conv, r.ui)
+	hs.drafts = handler.NewDraftsHandler(p, r.logger, hs.conv, r.approvals, r.ui)
 	logger := r.logger
 	if requireBrowserToken(tokenKind{bot: p.IsBotToken(), oauth: p.IsOAuth()}) {
 		hs.saved = handler.NewSavedHandler(p, logger, hs.conv)

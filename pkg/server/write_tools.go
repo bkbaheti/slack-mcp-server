@@ -14,6 +14,8 @@ var WriteTools = []string{
 	ToolConversationsUpdateMessage,
 	ToolConversationsDeleteMessage,
 	ToolFilesUpload,
+	ToolDraftsCreate,
+	ToolDraftsDelete,
 	ToolReactionsAdd,
 	ToolReactionsRemove,
 	ToolConversationsMark,

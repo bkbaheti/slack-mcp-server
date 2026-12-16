@@ -487,18 +487,20 @@ func TestShouldAddTool_Matrix(t *testing.T) {
 	}
 }
 
-func TestUnitLoggableToolParamsRedactsDraftText(t *testing.T) {
-	req := mcp.CallToolRequest{}
-	req.Params.Name = ToolDraftsCreate
-	req.Params.Arguments = map[string]any{"channel_id": "C123", "text": "private draft text"}
-	logged, ok := loggableToolParams(req).(map[string]any)
+func TestUnitRedactedLogParamsHidesDraftText(t *testing.T) {
+	params := mcp.CallToolParams{
+		Name:      ToolDraftsCreate,
+		Arguments: map[string]any{"channel_id": "C123", "text": "private draft text", "file_paths": "/tmp/a.pdf"},
+	}
+	logged := redactedLogParams(params)
+	args, ok := logged.Arguments.(map[string]any)
 	require.True(t, ok)
-	args := logged["arguments"].(map[string]any)
 	assert.Equal(t, "C123", args["channel_id"])
-	assert.Equal(t, 18, args["text_chars"])
-	assert.NotContains(t, args, "text")
+	assert.Equal(t, "/tmp/a.pdf", args["file_paths"])
+	assert.Equal(t, "[redacted, 18 chars]", args["text"])
+	assert.NotContains(t, fmt.Sprint(logged), "private draft text")
+	assert.Equal(t, "private draft text", params.Arguments.(map[string]any)["text"], "the original is not changed")
 
-	other := mcp.CallToolRequest{}
-	other.Params.Name = ToolChannelsList
-	assert.Equal(t, other.Params, loggableToolParams(other))
+	other := mcp.CallToolParams{Name: ToolChannelsList, Arguments: map[string]any{"text": "kept"}}
+	assert.Equal(t, other, redactedLogParams(other))
 }

@@ -72,9 +72,32 @@ type FilesHandler struct {
 	store       *approvals.Store
 	ui          UploadInteractor
 
-	teamMu   sync.Mutex
-	teamID   string
-	teamName string
+	teamInfo teamLookup
+}
+
+// teamLookup remembers the team ID and name of one workspace, so the approval
+// check does not call Slack on every request.
+type teamLookup struct {
+	mu   sync.Mutex
+	id   string
+	name string
+}
+
+// get returns the team ID and name of the workspace of p, or empty strings
+// when Slack does not answer. Only a successful answer is kept.
+func (t *teamLookup) get(ctx context.Context, p *provider.ApiProvider, logger *zap.Logger) (string, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.id != "" {
+		return t.id, t.name
+	}
+	ar, err := p.Slack().AuthTestContext(ctx)
+	if err != nil || ar == nil {
+		logger.Debug("auth.test unavailable for the approval check", zap.Error(err))
+		return "", ""
+	}
+	t.id, t.name = ar.TeamID, ar.Team
+	return t.id, t.name
 }
 
 // NewFilesHandler builds the upload handler. The conversations handler is used
@@ -335,31 +358,24 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 	}
 }
 
-// team returns the team ID and name of this workspace. A successful answer is
-// kept, so the approval check does not call Slack on every upload.
 func (fh *FilesHandler) team(ctx context.Context) (string, string) {
-	fh.teamMu.Lock()
-	defer fh.teamMu.Unlock()
-	if fh.teamID != "" {
-		return fh.teamID, fh.teamName
-	}
-	ar, err := fh.apiProvider.Slack().AuthTestContext(ctx)
-	if err != nil || ar == nil {
-		fh.logger.Debug("auth.test unavailable for the approval check", zap.Error(err))
-		return "", ""
-	}
-	fh.teamID, fh.teamName = ar.TeamID, ar.Team
-	return fh.teamID, fh.teamName
+	return fh.teamInfo.get(ctx, fh.apiProvider, fh.logger)
 }
 
 // project returns the first root of the client as a resolved absolute folder,
 // or "" when there is none.
 func (fh *FilesHandler) project(ctx context.Context) string {
+	return projectFromRoots(ctx, fh.ui, fh.logger)
+}
+
+// projectFromRoots is the project of a session: the first root of the client
+// as a resolved absolute folder, or "" when there is none.
+func projectFromRoots(ctx context.Context, ui UploadInteractor, logger *zap.Logger) string {
 	rctx, cancel := context.WithTimeout(ctx, rootsTimeout)
 	defer cancel()
-	roots, err := fh.ui.Roots(rctx)
+	roots, err := ui.Roots(rctx)
 	if err != nil {
-		fh.logger.Debug("roots/list failed, no project", zap.Error(err))
+		logger.Debug("roots/list failed, no project", zap.Error(err))
 		return ""
 	}
 	if len(roots) == 0 {
@@ -367,7 +383,7 @@ func (fh *FilesHandler) project(ctx context.Context) string {
 	}
 	p, err := rootToPath(roots[0].URI)
 	if err != nil {
-		fh.logger.Debug("first root is not usable, no project", zap.Error(err))
+		logger.Debug("first root is not usable, no project", zap.Error(err))
 		return ""
 	}
 	return p
@@ -417,26 +433,65 @@ func (fh *FilesHandler) offeredScopes(guard *uploadGuard, project string, up *up
 	if !needPath || !canPersist {
 		return nil
 	}
+	return offeredPathScopes(guard, project, []string{up.resolvedPath})
+}
+
+// offeredPathScopes lists the path_scope values for a set of resolved file
+// paths: a single file always; their folders unless one is too broad; the
+// whole project when every file is inside it and it is not itself too broad.
+func offeredPathScopes(guard *uploadGuard, project string, resolved []string) []string {
 	scopes := []string{pathScopeFile}
-	dir := filepath.Dir(up.resolvedPath)
-	if !broadFolder(guard, dir) {
+	folderOK := true
+	for _, p := range resolved {
+		if broadFolder(guard, filepath.Dir(p)) {
+			folderOK = false
+		}
+	}
+	if folderOK {
 		scopes = append(scopes, pathScopeFolder)
 	}
-	if approvals.PathInside(project, up.resolvedPath) && project != dir && !broadFolder(guard, project) {
+	projectOK, anyDeeper := project != "" && !broadFolder(guard, project), false
+	for _, p := range resolved {
+		if !approvals.PathInside(project, p) {
+			projectOK = false
+		}
+		if project != filepath.Dir(p) {
+			anyDeeper = true
+		}
+	}
+	if projectOK && anyDeeper {
 		scopes = append(scopes, pathScopeProject)
 	}
 	return scopes
 }
 
 func grantFor(scope, project, resolved string) *approvals.PathGrant {
-	switch scope {
-	case pathScopeFolder:
-		return &approvals.PathGrant{Path: filepath.Dir(resolved), Scope: approvals.ScopeFolder}
-	case pathScopeProject:
-		return &approvals.PathGrant{Path: project, Scope: approvals.ScopeFolder}
-	default:
-		return &approvals.PathGrant{Path: resolved, Scope: approvals.ScopeFile}
+	return grantsFor(scope, project, []string{resolved})[0]
+}
+
+// grantsFor returns the grants that remember the chosen scope for the given
+// resolved paths, one per distinct file or folder.
+func grantsFor(scope, project string, resolved []string) []*approvals.PathGrant {
+	var grants []*approvals.PathGrant
+	seen := map[string]bool{}
+	add := func(g *approvals.PathGrant) {
+		if !seen[g.Path] {
+			seen[g.Path] = true
+			grants = append(grants, g)
+		}
 	}
+	if scope == pathScopeProject {
+		add(&approvals.PathGrant{Path: project, Scope: approvals.ScopeFolder})
+		return grants
+	}
+	for _, p := range resolved {
+		if scope == pathScopeFolder {
+			add(&approvals.PathGrant{Path: filepath.Dir(p), Scope: approvals.ScopeFolder})
+		} else {
+			add(&approvals.PathGrant{Path: p, Scope: approvals.ScopeFile})
+		}
+	}
+	return grants
 }
 
 // printable keeps text that came from the model from reshaping the dialog.
