@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,13 +30,12 @@ import (
 // tokens get not_allowed_token_type. The session is the workspace's own
 // xoxc/xoxd pair when it has one (even if an xoxp token is the one the server
 // authenticates with), otherwise the one printed by the command named in
-// SLACK_MCP_SESSION_CREDS_COMMAND, which must print {"xoxc": "...", "d": "..."}
-// on stdout. The session is kept in memory only and never logged.
+// SLACK_MCP_SESSION_CREDS_COMMAND (single-workspace mode only: the path of an
+// executable, no arguments), which must exit 0 and print {"xoxc": "...", "d":
+// "..."} on stdout. The session is kept in memory only and never logged.
 //
 // Attached files are uploaded with the same session and no channel, so they
 // stay private until the user sends the draft.
-
-const defaultDraftsAPIBase = "https://slack.com/api/"
 
 const (
 	envDraftsTool         = "SLACK_MCP_DRAFTS_TOOL"
@@ -57,8 +57,14 @@ type DraftsHandler struct {
 	ui          UploadInteractor
 	teamInfo    teamLookup
 
-	// apiBase is the Slack API URL (with trailing slash); tests point it at a fake.
+	// apiBase is the Slack API URL (with trailing slash), taken from the
+	// workspace; tests point it at a fake.
 	apiBase string
+
+	// allowSessionCommand lets SLACK_MCP_SESSION_CREDS_COMMAND supply the
+	// session. It is off in many-workspaces mode: one global command cannot
+	// know which workspace it belongs to.
+	allowSessionCommand bool
 
 	sessionMu     sync.Mutex
 	cachedSession *sessionCreds
@@ -68,32 +74,77 @@ type DraftsHandler struct {
 // NewDraftsHandler builds the drafts handler. conv resolves channel names;
 // store and ui serve the approval of local attachments and are shared by all
 // workspaces.
-func NewDraftsHandler(p *provider.ApiProvider, logger *zap.Logger, conv *ConversationsHandler, store *approvals.Store, ui UploadInteractor) *DraftsHandler {
-	return &DraftsHandler{apiProvider: p, logger: logger, conv: conv, store: store, ui: ui, apiBase: defaultDraftsAPIBase}
+//
+// allowSessionCommand is true in single-workspace mode only.
+func NewDraftsHandler(p *provider.ApiProvider, logger *zap.Logger, conv *ConversationsHandler, store *approvals.Store, ui UploadInteractor, allowSessionCommand bool) *DraftsHandler {
+	return &DraftsHandler{apiProvider: p, logger: logger, conv: conv, store: store, ui: ui, apiBase: p.APIBase(), allowSessionCommand: allowSessionCommand}
+}
+
+const (
+	sessionCommandTimeout = 30 * time.Second
+	sessionCommandMaxOut  = 64 << 10
+)
+
+// limitWriter keeps at most max bytes and remembers when more came.
+type limitWriter struct {
+	buf      bytes.Buffer
+	max      int
+	overflow bool
+}
+
+func (w *limitWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.max {
+		w.overflow = true
+		return len(p), nil
+	}
+	return w.buf.Write(p)
 }
 
 func (dh *DraftsHandler) loadSession(ctx context.Context, refresh bool) (*sessionCreds, error) {
 	dh.sessionMu.Lock()
-	defer dh.sessionMu.Unlock()
 	if dh.cachedSession != nil && !refresh {
+		defer dh.sessionMu.Unlock()
 		return dh.cachedSession, nil
 	}
 	if xoxc, xoxd := dh.apiProvider.BrowserSession(); strings.HasPrefix(xoxc, "xoxc-") && xoxd != "" {
+		defer dh.sessionMu.Unlock()
 		dh.cachedSession, dh.fromCommand = &sessionCreds{Xoxc: xoxc, D: xoxd}, false
 		return dh.cachedSession, nil
 	}
+	dh.sessionMu.Unlock()
+
 	command := strings.TrimSpace(os.Getenv("SLACK_MCP_SESSION_CREDS_COMMAND"))
-	if command == "" {
-		return nil, errors.New("drafts need a browser session: configure SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN (or xoxc_token and xoxd_token for this workspace), or set SLACK_MCP_SESSION_CREDS_COMMAND")
+	if !dh.allowSessionCommand || command == "" {
+		return nil, errNoBrowserSession
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
+	// The command runs without the lock, so a slow command does not block
+	// other calls.
+	creds, err := runSessionCommand(ctx, command)
+	if err != nil {
+		return nil, err
+	}
+	dh.sessionMu.Lock()
+	defer dh.sessionMu.Unlock()
+	dh.cachedSession, dh.fromCommand = creds, true
+	return creds, nil
+}
+
+// runSessionCommand runs the executable (no arguments) and reads the session
+// it prints. A non-zero exit, too much output or unusable output is an error.
+func runSessionCommand(ctx context.Context, command string) (*sessionCreds, error) {
+	runCtx, cancel := context.WithTimeout(ctx, sessionCommandTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(runCtx, command).Output()
+	cmd := exec.CommandContext(runCtx, command)
+	out := &limitWriter{max: sessionCommandMaxOut}
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("session credentials command failed: %v", err)
+	}
+	if out.overflow {
+		return nil, errors.New("session credentials command printed too much output")
+	}
 	var creds sessionCreds
-	if jsonErr := json.Unmarshal(out, &creds); jsonErr != nil {
-		if err != nil {
-			return nil, fmt.Errorf("session credentials command failed: %v", err)
-		}
+	if err := json.Unmarshal(out.buf.Bytes(), &creds); err != nil {
 		return nil, errors.New("session credentials command returned invalid output")
 	}
 	if creds.Error != "" {
@@ -102,8 +153,17 @@ func (dh *DraftsHandler) loadSession(ctx context.Context, refresh bool) (*sessio
 	if !strings.HasPrefix(creds.Xoxc, "xoxc-") || creds.D == "" {
 		return nil, errors.New("session credentials command returned no usable session")
 	}
-	dh.cachedSession, dh.fromCommand = &creds, true
-	return dh.cachedSession, nil
+	return &creds, nil
+}
+
+// httpDo sends a request with the workspace's HTTP client. The d cookie is
+// added here unless that client already sends it.
+func (dh *DraftsHandler) httpDo(req *http.Request, creds *sessionCreds) (*http.Response, error) {
+	client, hasCookie := dh.apiProvider.SessionHTTP()
+	if !hasCookie && creds != nil {
+		req.Header.Set("Cookie", "d="+creds.D)
+	}
+	return client.Do(req)
 }
 
 func (dh *DraftsHandler) sessionAPICall(ctx context.Context, method string, form url.Values) (map[string]any, error) {
@@ -122,8 +182,7 @@ func (dh *DraftsHandler) sessionAPICall(ctx context.Context, method string, form
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("Cookie", "d="+creds.D)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := dh.httpDo(req, creds)
 		if err != nil {
 			return nil, fmt.Errorf("%s request failed: %w", method, err)
 		}
@@ -172,7 +231,7 @@ func (dh *DraftsHandler) uploadFilePrivately(ctx context.Context, name string, f
 		return "", err
 	}
 	req.ContentLength = size
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := dh.httpDo(req, nil)
 	if err != nil {
 		return "", fmt.Errorf("uploading %s: %w", name, err)
 	}
@@ -355,9 +414,17 @@ func splitList(value string) []string {
 // DraftsCreateHandler saves an unsent draft (text plus optional private file
 // uploads) for the signed-in user. Nothing is posted.
 func (dh *DraftsHandler) DraftsCreateHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	// Deliberately not logging request.Params: they carry the draft text.
+	if ready, err := dh.apiProvider.IsReady(); !ready {
+		dh.logger.Error("API provider not ready", zap.Error(err))
+		return nil, err
+	}
 	config, err := draftsToolConfig()
 	if err != nil {
 		return nil, err
+	}
+	if _, old := request.GetArguments()["broadcast"]; old {
+		return nil, errors.New("broadcast was renamed to reply_broadcast")
 	}
 	channel := strings.TrimSpace(request.GetString("channel_id", ""))
 	if channel == "" {
@@ -365,6 +432,9 @@ func (dh *DraftsHandler) DraftsCreateHandler(ctx context.Context, request mcp.Ca
 	}
 	if channel, err = dh.conv.resolveChannelID(ctx, channel); err != nil {
 		return nil, err
+	}
+	if !channelIDRe.MatchString(channel) {
+		return nil, fmt.Errorf("%q is not a Slack channel ID (like C0123456789, D0123456789 or G0123456789)", printable(channel))
 	}
 	if !isChannelAllowedForConfig(channel, config) {
 		return nil, fmt.Errorf("drafts_create is not allowed for channel %q by SLACK_MCP_DRAFTS_TOOL", channel)
@@ -390,7 +460,8 @@ func (dh *DraftsHandler) DraftsCreateHandler(ctx context.Context, request mcp.Ca
 	}
 	files, err := openDraftFiles(guard, splitList(request.GetString("file_paths", "")))
 	if err != nil {
-		return nil, err
+		// The error names files: show it to the model, keep it out of the log.
+		return mcp.NewToolResultError(err.Error()), nil
 	}
 	defer closeDraftFiles(files)
 
@@ -412,7 +483,9 @@ func (dh *DraftsHandler) DraftsCreateHandler(ctx context.Context, request mcp.Ca
 			continue
 		}
 		if threadTS == "" && draftThread == "" && replaceID == "" {
-			return nil, fmt.Errorf("channel %s already has an unsent draft %v (%q); pass replace_draft_id to replace it", channel, draft["id"], richTextPreview(draft["blocks"], 80))
+			// The preview is the user's private text: the model sees it, the
+			// log (which records handler errors) does not.
+			return mcp.NewToolResultError(fmt.Sprintf("channel %s already has an unsent draft %v (%q); pass replace_draft_id to replace it", channel, draft["id"], richTextPreview(draft["blocks"], 80))), nil
 		}
 	}
 	if replaceID != "" && replace == nil {
@@ -435,7 +508,7 @@ func (dh *DraftsHandler) DraftsCreateHandler(ctx context.Context, request mcp.Ca
 		name := filepath.Base(f.resolved)
 		fileID, err := dh.uploadFilePrivately(ctx, name, f.file, f.size)
 		if err != nil {
-			return nil, fmt.Errorf("uploading %q: %w", name, err)
+			return mcp.NewToolResultError(fmt.Sprintf("uploading %q: %v", name, err)), nil
 		}
 		uploads = append(uploads, uploaded{ID: fileID, Name: name, Size: f.size})
 		fileIDs = append(fileIDs, fileID)
@@ -597,3 +670,5 @@ func (dh *DraftsHandler) DraftsDeleteHandler(ctx context.Context, request mcp.Ca
 	out, _ := json.Marshal(map[string]any{"draft_id": draftID, "deleted": true})
 	return mcp.NewToolResultText(string(out)), nil
 }
+
+var errNoBrowserSession = errors.New("this workspace has no browser session (xoxc token and xoxd cookie), which drafts need: add xoxc_token and xoxd_token for it, or in single-workspace mode set SLACK_MCP_SESSION_CREDS_COMMAND")

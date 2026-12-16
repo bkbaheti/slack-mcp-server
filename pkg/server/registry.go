@@ -125,6 +125,9 @@ type registry struct {
 
 func newRegistry(s *server.MCPServer, workspaces []Workspace, defaultName string, multi bool, logger *zap.Logger) *registry {
 	reg := &registry{s: s, logger: logger, multi: multi, defaultName: defaultName}
+	if multi && strings.TrimSpace(os.Getenv("SLACK_MCP_SESSION_CREDS_COMMAND")) != "" {
+		logger.Warn("SLACK_MCP_SESSION_CREDS_COMMAND is ignored in many-workspaces mode: the drafts tools need each workspace's own xoxc_token and xoxd_token")
+	}
 	reg.ui = newSessionInteractor(s)
 	reg.approvals = newApprovalsStore(logger)
 
@@ -169,7 +172,7 @@ func (r *registry) newHandlerSet(p *provider.ApiProvider) *handlerSet {
 	}
 	hs.files = handler.NewFilesHandler(p, r.logger, hs.conv, r.approvals, r.ui)
 	hs.msgs = handler.NewMessagesHandler(p, r.logger, hs.conv, r.ui)
-	hs.drafts = handler.NewDraftsHandler(p, r.logger, hs.conv, r.approvals, r.ui)
+	hs.drafts = handler.NewDraftsHandler(p, r.logger, hs.conv, r.approvals, r.ui, !r.multi)
 	logger := r.logger
 	if requireBrowserToken(tokenKind{bot: p.IsBotToken(), oauth: p.IsOAuth()}) {
 		hs.saved = handler.NewSavedHandler(p, logger, hs.conv)

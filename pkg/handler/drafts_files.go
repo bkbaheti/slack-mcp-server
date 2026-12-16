@@ -2,9 +2,7 @@ package handler
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -13,42 +11,44 @@ import (
 )
 
 // A local file attached to a draft goes through the same hard-deny checks as
-// files_upload (upload_guard.go) and the same path approval (project from the
-// client's roots, approvals file). No channel approval is asked: nothing is
-// posted, the user sends the draft themselves.
+// files_upload (openLocal) and the same path approval (askApproval). No
+// channel approval is asked: nothing is posted, the user sends the draft
+// themselves.
 
-// draftFile is one local attachment, already checked and opened. The caller
-// must close file.
-type draftFile struct {
-	file     *os.File
-	size     int64
-	resolved string // the descriptor's own real path
-}
+// maxDraftFiles is the most local files one draft takes.
+const maxDraftFiles = 10
 
-// openDraftFiles checks and opens every path. If any path is refused, nothing
-// stays open and the error says which one.
-func openDraftFiles(guard *uploadGuard, paths []string) ([]draftFile, error) {
-	var files []draftFile
+// openDraftFiles checks and opens every path. Repeated paths (also when they
+// resolve to the same file) count once. If any path is refused, nothing stays
+// open and the error says which one.
+func openDraftFiles(guard *uploadGuard, paths []string) ([]*localFile, error) {
+	var files []*localFile
+	given, opened := map[string]bool{}, map[string]bool{}
 	for _, path := range paths {
-		resolved, err := guard.resolveFile(path)
-		if err == nil {
-			err = guard.checkName(filepath.Base(resolved))
+		if given[path] {
+			continue
 		}
+		given[path] = true
+		if len(given) > maxDraftFiles {
+			closeDraftFiles(files)
+			return nil, fmt.Errorf("a draft takes at most %d local files", maxDraftFiles)
+		}
+		lf, err := openLocal(guard, path)
 		if err != nil {
 			closeDraftFiles(files)
 			return nil, err
 		}
-		f, size, real, err := guard.openChecked(resolved)
-		if err != nil {
-			closeDraftFiles(files)
-			return nil, err
+		if opened[lf.resolved] {
+			_ = lf.file.Close()
+			continue
 		}
-		files = append(files, draftFile{file: f, size: size, resolved: real})
+		opened[lf.resolved] = true
+		files = append(files, lf)
 	}
 	return files, nil
 }
 
-func closeDraftFiles(files []draftFile) {
+func closeDraftFiles(files []*localFile) {
 	for _, f := range files {
 		_ = f.file.Close()
 	}
@@ -56,25 +56,24 @@ func closeDraftFiles(files []draftFile) {
 
 // authoriseFiles asks the human to approve the file locations that are not
 // approved yet. It returns nil when the files may be uploaded.
-func (dh *DraftsHandler) authoriseFiles(ctx context.Context, files []draftFile, channel string, guard *uploadGuard) error {
+func (dh *DraftsHandler) authoriseFiles(ctx context.Context, files []*localFile, channel string, guard *uploadGuard) error {
 	if len(files) == 0 {
 		return nil
 	}
 	project := projectFromRoots(ctx, dh.ui, dh.logger)
 
-	needs := make([]bool, len(files))
-	var needPaths []string
+	paths := make([]string, len(files))
 	for i, f := range files {
-		needs[i] = true
-		if project != "" {
-			ok, err := dh.store.PathApproved(project, f.resolved)
-			if err != nil {
-				return err
-			}
-			needs[i] = !ok
-		}
-		if needs[i] {
-			needPaths = append(needPaths, f.resolved)
+		paths[i] = f.resolved
+	}
+	needs, err := pathsNeedingApproval(dh.store, project, paths)
+	if err != nil {
+		return err
+	}
+	var needPaths []string
+	for i, n := range needs {
+		if n {
+			needPaths = append(needPaths, paths[i])
 		}
 	}
 	if len(needPaths) == 0 {
@@ -83,67 +82,46 @@ func (dh *DraftsHandler) authoriseFiles(ctx context.Context, files []draftFile, 
 		return nil
 	}
 
-	if !dh.ui.SupportsElicitation(ctx) {
-		dh.logger.Warn("draft attachments need approval but the client cannot be asked", zap.String("channel", channel))
-		return errors.New(errNoApproval)
-	}
-
 	canPersist := project != ""
 	var scopes []string
 	if canPersist {
 		scopes = offeredPathScopes(guard, project, needPaths)
 	}
 	_, teamName := dh.teamInfo.get(ctx, dh.apiProvider, dh.logger)
-	req := buildDraftFilesElicitation(files, needs, channelLabelFor(dh.apiProvider, channel), teamName, project, canPersist, scopes)
+	req := buildDraftFilesElicitation(files, needs, needPaths, channelLabelFor(dh.apiProvider, channel), teamName, project, canPersist, scopes)
 
-	res, err := askHuman(ctx, dh.ui, req)
-	if err != nil {
-		dh.logger.Warn("draft attachments approval dialog failed", zap.Error(err))
-		return errors.New(errNoApproval)
-	}
-	decision, scope := parseAnswer(res, canPersist, scopes)
-	dh.logger.Info("draft attachments approval answered",
-		zap.String("decision", decision), zap.String("channel", channel), zap.Int("files", len(files)))
-
-	switch decision {
-	case decisionAllowOnce:
-		return nil
-	case decisionAllowAlways:
-		for _, grant := range grantsFor(scope, project, needPaths) {
-			if err := dh.store.Save(project, "", "", grant); err != nil {
-				dh.logger.Error("cannot save the approval", zap.Error(err))
-				return fmt.Errorf("the files were approved but the approval could not be saved, so nothing was uploaded: %w", err)
-			}
-		}
-		return nil
-	case decisionNoAnswer:
-		return errors.New(errNoApproval)
-	default:
-		return errors.New(errDraftsAttachDenied)
-	}
+	deps := approverDeps{ui: dh.ui, store: dh.store, logger: dh.logger, tool: "drafts_create"}
+	return deps.askApproval(ctx, req, canPersist, scopes,
+		approvalGrant{project: project, paths: needPaths}, errNoApproval, errDraftsAttachDenied)
 }
 
 // buildDraftFilesElicitation writes the dialog. Claude Code shows only the
-// first three lines, so they say what matters: how many files go to which
-// draft, which files, and what needs approval.
-func buildDraftFilesElicitation(files []draftFile, needs []bool, channelLabel, teamName, project string, canPersist bool, scopes []string) mcp.ElicitationRequest {
+// first three lines, so they say what matters: which files go to which draft,
+// and what needs approval.
+func buildDraftFilesElicitation(files []*localFile, needs []bool, needPaths []string, channelLabel, teamName, project string, canPersist bool, scopes []string) mcp.ElicitationRequest {
 	var b strings.Builder
 
-	noun := "files"
-	if len(files) == 1 {
-		noun = "file"
+	var total int64
+	names := make([]string, len(files))
+	for i, f := range files {
+		total += f.size
+		names[i] = fmt.Sprintf("%s (%s)", printable(filepath.Base(f.resolved)), humanBytes(f.size))
 	}
-	line1 := fmt.Sprintf("Attach %d %s to a draft in %s", len(files), noun, channelLabel)
+	line1 := "Attach " + names[0]
+	if len(files) > 1 {
+		line1 = fmt.Sprintf("Attach %d files (%s total)", len(files), humanBytes(total))
+	}
+	line1 += " to a draft in " + channelLabel
 	if teamName != "" {
 		line1 += " in " + printable(teamName)
 	}
 	b.WriteString(line1 + "?\n")
 
-	names := make([]string, len(files))
-	for i, f := range files {
-		names[i] = fmt.Sprintf("%s (%s)", printable(filepath.Base(f.resolved)), humanBytes(f.size))
+	if len(files) > 1 {
+		fmt.Fprintf(&b, "Files: %s. Nothing is posted: they stay private until you send the draft.\n", strings.Join(names, ", "))
+	} else {
+		b.WriteString("Nothing is posted: the file stays private until you send the draft.\n")
 	}
-	fmt.Fprintf(&b, "Files: %s. Nothing is posted: they stay private until you send the draft.\n", strings.Join(names, ", "))
 
 	proj := "none (this client reported no folder, so approvals cannot be saved)"
 	if project != "" {
@@ -160,55 +138,18 @@ func buildDraftFilesElicitation(files []draftFile, needs []bool, channelLabel, t
 		fmt.Fprintf(&b, "File %d: %s, %d bytes%s\n", i+1, printable(f.resolved), f.size, needsTag(needs[i]))
 	}
 
-	b.WriteString("\nOptions for decision:\n")
-	b.WriteString("- allow_once: attach now and remember nothing.\n")
-	decisions := []string{decisionAllowOnce}
-	if canPersist {
-		decisions = append(decisions, decisionAllowAlways)
-		b.WriteString("- allow_always: attach now and remember the file location chosen in path_scope for this project, so you are not asked again.\n")
-	}
-	decisions = append(decisions, decisionDeny)
-	b.WriteString("- deny: do not attach.\n")
-
-	props := map[string]any{
-		"decision": map[string]any{
-			"type":        "string",
-			"title":       "Decision",
-			"description": "allow_once, allow_always or deny",
-			"enum":        decisions,
-			"default":     decisionDeny,
-		},
-	}
-	required := []string{"decision"}
-
-	if len(scopes) > 0 {
-		b.WriteString("\nOptions for path_scope (used with allow_always):\n")
-		for _, s := range scopes {
-			switch s {
-			case pathScopeFile:
-				b.WriteString("- file: only the files listed above\n")
-			case pathScopeFolder:
-				b.WriteString("- folder: every file in the folders of the files listed above, and below\n")
-			case pathScopeProject:
-				fmt.Fprintf(&b, "- project: every file in %s and below\n", printable(project))
+	return decisionForm(&b, "attach", "the file location chosen in path_scope", canPersist, scopes, func(scope string) string {
+		switch scope {
+		case pathScopeFile:
+			return "- file: only the files that need approval, as listed above\n"
+		case pathScopeFolder:
+			var dirs []string
+			for _, g := range grantsFor(pathScopeFolder, project, needPaths) {
+				dirs = append(dirs, printable(g.Path))
 			}
+			return fmt.Sprintf("- folder: every file in %s and below\n", strings.Join(dirs, ", "))
+		default:
+			return fmt.Sprintf("- project: every file in %s and below\n", printable(project))
 		}
-		props["path_scope"] = map[string]any{
-			"type":        "string",
-			"title":       "Path scope",
-			"description": "Which file location to remember when you choose allow_always",
-			"enum":        scopes,
-			"default":     pathScopeFile,
-		}
-		required = append(required, "path_scope")
-	}
-
-	return mcp.ElicitationRequest{Params: mcp.ElicitationParams{
-		Message: b.String(),
-		RequestedSchema: map[string]any{
-			"type":       "object",
-			"properties": props,
-			"required":   required,
-		},
-	}}
+	})
 }

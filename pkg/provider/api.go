@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -285,6 +286,9 @@ type MCPSlackClient struct {
 	demo         bool // demo credentials: auth.test is answered locally
 	edgeFailed   bool // set when edge API fails; subsequent calls skip straight to standard API
 	teamEndpoint string
+
+	httpClient *http.Client // the client of slackClient: proxy, TLS, user agent
+	hasCookie  bool         // httpClient already sends the xoxd cookie
 }
 
 type ApiProvider struct {
@@ -380,6 +384,8 @@ func NewMCPSlackClient(authProvider auth.Provider, logger *zap.Logger) (*MCPSlac
 		isOAuth:      isOAuth,
 		isBotToken:   isBotToken,
 		teamEndpoint: authResp.URL,
+		httpClient:   httpClient,
+		hasCookie:    len(authProvider.Cookies()) > 0,
 	}, nil
 }
 
@@ -1646,6 +1652,28 @@ func (ap *ApiProvider) Slack() SlackAPI {
 // APIs (drafts) accept nothing but a browser session.
 func (ap *ApiProvider) BrowserSession() (xoxc, xoxd string) {
 	return ap.browserXoxc, ap.browserXoxd
+}
+
+// SessionHTTP returns the HTTP client the workspace uses for Slack (proxy,
+// custom TLS, user agent, timeouts) and whether it already sends the xoxd
+// cookie. Without a configured client it returns http.DefaultClient.
+func (ap *ApiProvider) SessionHTTP() (client *http.Client, hasCookie bool) {
+	if c, ok := ap.client.(*MCPSlackClient); ok && c != nil && c.httpClient != nil {
+		return c.httpClient, c.hasCookie
+	}
+	return http.DefaultClient, false
+}
+
+// APIBase returns the Slack Web API URL (with a trailing slash) of this
+// workspace: slack-gov.com for GovSlack, otherwise the workspace's own URL.
+func (ap *ApiProvider) APIBase() string {
+	if os.Getenv("SLACK_MCP_GOVSLACK") == "true" {
+		return "https://slack-gov.com/api/"
+	}
+	if c, ok := ap.client.(*MCPSlackClient); ok && c != nil && c.teamEndpoint != "" {
+		return strings.TrimSuffix(c.teamEndpoint, "/") + "/api/"
+	}
+	return "https://slack.com/api/"
 }
 
 func (ap *ApiProvider) IsBotToken() bool {
