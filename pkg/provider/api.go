@@ -747,6 +747,17 @@ func newWithAuth(transport string, authProvider auth.ValueAuth, opts Options, de
 		}
 	}
 
+	return newProvider(transport, client, usersCache, channelsCache, logger), nil
+}
+
+// NewWithClient builds a provider around an existing Slack client, with empty
+// caches that are never written to disk. It exists for tests of code that
+// needs a provider without a real Slack connection.
+func NewWithClient(transport string, client SlackAPI, logger *zap.Logger) *ApiProvider {
+	return newProvider(transport, client, "", "", logger)
+}
+
+func newProvider(transport string, client SlackAPI, usersCachePath, channelsCachePath string, logger *zap.Logger) *ApiProvider {
 	ap := &ApiProvider{
 		transport: transport,
 		client:    client,
@@ -756,8 +767,8 @@ func newWithAuth(transport string, authProvider auth.ValueAuth, opts Options, de
 		cacheTTL:           getCacheTTL(),
 		minRefreshInterval: getMinRefreshInterval(),
 
-		usersCachePath:    usersCache,
-		channelsCachePath: channelsCache,
+		usersCachePath:    usersCachePath,
+		channelsCachePath: channelsCachePath,
 	}
 	// Initialize with empty snapshots
 	ap.usersSnapshot.Store(&UsersCache{
@@ -768,7 +779,7 @@ func newWithAuth(transport string, authProvider auth.ValueAuth, opts Options, de
 		Channels:    make(map[string]Channel),
 		ChannelsInv: make(map[string]string),
 	})
-	return ap, nil
+	return ap
 }
 
 func (ap *ApiProvider) RefreshUsers(ctx context.Context) error {

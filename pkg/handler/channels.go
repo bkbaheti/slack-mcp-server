@@ -96,7 +96,7 @@ func (ch *ChannelsHandler) ChannelsResource(ctx context.Context, request mcp.Rea
 
 	return []mcp.ResourceContents{
 		mcp.TextResourceContents{
-			URI:      "slack://" + ws + "/channels",
+			URI:      resourceURI(request, "slack://"+ws+"/channels"),
 			MIMEType: "text/csv",
 			Text:     string(csvBytes),
 		},
