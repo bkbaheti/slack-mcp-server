@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"sync"
 	"time"
@@ -9,16 +10,6 @@ import (
 	"github.com/korotovsky/slack-mcp-server/pkg/server"
 	"go.uber.org/zap"
 )
-
-// warmupMode says how a workspace's cache warm-up treats failures.
-type warmupMode struct {
-	// exitOnError stops the process when a cache cannot be filled. Only the
-	// single-workspace setup does this: with many workspaces one failing
-	// workspace must not stop the others.
-	exitOnError bool
-	// demoAllowed lets the "demo" tokens in the environment skip the warm-up.
-	demoAllowed bool
-}
 
 // startSingleWorkspace is the setup from the SLACK_MCP_*_TOKEN env vars. It
 // fails fast on any error.
@@ -35,9 +26,8 @@ func startSingleWorkspace(transport string, noCache bool, enabledTools []string,
 		go func() {
 			var once sync.Once
 
-			mode := warmupMode{exitOnError: true, demoAllowed: true}
-			newUsersWatcher(p, &once, logger, mode)()
-			newChannelsWatcher(p, &once, logger, mode)()
+			newUsersWatcher(p, &once, logger)()
+			newChannelsWatcher(p, &once, logger)()
 		}()
 	}
 
@@ -53,10 +43,10 @@ func startSingleWorkspace(transport string, noCache bool, enabledTools []string,
 	return s, ready, waitReady
 }
 
-// startMultiWorkspace builds one provider per workspace in the file, starts
-// every cache warm-up independently and concurrently, and returns one server
-// for all of them. A workspace that fails to start is reported and marked
-// unavailable; the others keep running. A bad config file stops startup.
+// startMultiWorkspace serves every workspace in the file from one server. The
+// server starts at once with the tools and the workspace list taken from the
+// config; each workspace is started, retried and warmed up on its own in the
+// background (see supervisor). A bad config file stops startup.
 func startMultiWorkspace(path, transport string, noCache bool, enabledTools []string, logger *zap.Logger) (s *server.MCPServer, ready func() bool, waitReady func()) {
 	cfg, err := provider.LoadWorkspacesFile(path)
 	if err != nil {
@@ -73,72 +63,36 @@ func startMultiWorkspace(path, transport string, noCache bool, enabledTools []st
 			)
 		}
 	}
-
-	// Authenticate every workspace concurrently: one slow or failing
-	// workspace must not delay or stop the others.
-	workspaces := make([]server.Workspace, len(cfg.Workspaces))
-	var wg sync.WaitGroup
-	for i, w := range cfg.Workspaces {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			wsLogger := logger.With(zap.String("workspace", w.Name))
-			p, err := provider.NewFromTokens(transport, w.Tokens, provider.Options{IgnoreCachePathEnv: true}, wsLogger)
-			if err != nil {
-				wsLogger.Error("Workspace is unavailable, the other workspaces keep running",
-					zap.String("context", "console"),
-					zap.Error(err),
-				)
-				workspaces[i] = server.Workspace{Name: w.Name, Err: err}
-				return
-			}
-			workspaces[i] = server.Workspace{Name: w.Name, Provider: p}
-		}()
-	}
-	wg.Wait()
-
-	s = server.NewMultiWorkspaceMCPServer(transport, workspaces, cfg.DefaultWorkspace, logger, enabledTools)
-
-	var started []*provider.ApiProvider
-	warmups := sync.WaitGroup{}
-	for _, w := range workspaces {
-		if w.Provider == nil {
-			continue
-		}
-		started = append(started, w.Provider)
-
-		if noCache {
-			w.Provider.SkipCache()
-			continue
-		}
-
-		warmups.Add(1)
-		go func() {
-			defer warmups.Done()
-			wsLogger := logger.With(zap.String("workspace", w.Name))
-			var once sync.Once
-
-			mode := warmupMode{}
-			newUsersWatcher(w.Provider, &once, wsLogger, mode)()
-			newChannelsWatcher(w.Provider, &once, wsLogger, mode)()
-		}()
-	}
 	if noCache {
 		logger.Info("Cache loading disabled via --no-cache flag",
 			zap.String("context", "console"),
 		)
 	}
 
-	ready = func() bool {
-		for _, p := range started {
-			if ok, _ := p.IsReady(); !ok {
-				return false
-			}
-		}
-		return true
+	workspaces := make([]server.Workspace, len(cfg.Workspaces))
+	for i, w := range cfg.Workspaces {
+		workspaces[i] = server.Workspace{Name: w.Name, Tokens: w.Tokens}
 	}
-	// Each warm-up ends when its caches are filled or it failed, so a workspace
-	// that cannot warm up does not hold stdio start forever.
-	waitReady = warmups.Wait
-	return s, ready, waitReady
+	s = server.NewMultiWorkspaceMCPServer(transport, workspaces, cfg.DefaultWorkspace, logger, enabledTools)
+
+	sv := &supervisor{
+		sink:   s,
+		policy: defaultRetryPolicy,
+		logger: logger,
+		sleep:  sleepContext,
+		build: func(w provider.WorkspaceConfig, wsLogger *zap.Logger) (*provider.ApiProvider, error) {
+			return provider.NewFromTokens(transport, w.Tokens, provider.Options{IgnoreCachePathEnv: true}, wsLogger)
+		},
+		warm: warmWorkspace,
+	}
+
+	// Each workspace counts as settled once it is ready or has failed at least
+	// once, so stdio start never waits for a workspace that keeps retrying.
+	var settled sync.WaitGroup
+	for _, w := range cfg.Workspaces {
+		settled.Add(1)
+		go sv.run(context.Background(), w, noCache, settled.Done)
+	}
+
+	return s, s.WorkspacesReady, settled.Wait
 }

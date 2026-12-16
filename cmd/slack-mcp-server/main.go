@@ -61,6 +61,8 @@ func main() {
 		)
 	}
 
+	enabledTools = dropWorkspacesListTool(enabledTools, os.Getenv(provider.WorkspacesFileEnv) != "", logger)
+
 	err = server.ValidateEnabledTools(enabledTools)
 	if err != nil {
 		logger.Fatal("error in SLACK_MCP_ENABLED_TOOLS",
@@ -165,13 +167,13 @@ func main() {
 	}
 }
 
-func newUsersWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logger, mode warmupMode) func() {
+func newUsersWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logger) func() {
 	return func() {
 		logger.Info("Caching users collection...",
 			zap.String("context", "console"),
 		)
 
-		if mode.demoAllowed && provider.TokensFromEnv().IsDemo() {
+		if provider.TokensFromEnv().IsDemo() {
 			logger.Info("Demo credentials are set, skip",
 				zap.String("context", "console"),
 			)
@@ -180,13 +182,6 @@ func newUsersWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logge
 
 		err := p.RefreshUsers(context.Background())
 		if err != nil {
-			if !mode.exitOnError {
-				logger.Error("Error booting provider; this workspace stays without a ready cache",
-					zap.String("context", "console"),
-					zap.Error(err),
-				)
-				return
-			}
 			logger.Fatal("Error booting provider",
 				zap.String("context", "console"),
 				zap.Error(err),
@@ -204,13 +199,13 @@ func newUsersWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logge
 	}
 }
 
-func newChannelsWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logger, mode warmupMode) func() {
+func newChannelsWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Logger) func() {
 	return func() {
 		logger.Info("Caching channels collection...",
 			zap.String("context", "console"),
 		)
 
-		if mode.demoAllowed && provider.TokensFromEnv().IsDemo() {
+		if provider.TokensFromEnv().IsDemo() {
 			logger.Info("Demo credentials are set, skip.",
 				zap.String("context", "console"),
 			)
@@ -219,13 +214,6 @@ func newChannelsWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Lo
 
 		err := p.RefreshChannels(context.Background())
 		if err != nil {
-			if !mode.exitOnError {
-				logger.Error("Error booting provider; this workspace stays without a ready cache",
-					zap.String("context", "console"),
-					zap.Error(err),
-				)
-				return
-			}
 			logger.Fatal("Error booting provider",
 				zap.String("context", "console"),
 				zap.Error(err),
@@ -396,4 +384,23 @@ func getConsoleLevelEncoder(useColors bool) zapcore.LevelEncoder {
 // serveHTTP listens on addr and serves handler until the server fails.
 func serveHTTP(addr string, handler http.Handler) error {
 	return (&http.Server{Addr: addr, Handler: handler}).ListenAndServe()
+}
+
+// dropWorkspacesListTool takes workspaces_list out of an enabled-tools list.
+// In multi-workspace mode the tool is always on, so naming it is harmless; in
+// single-workspace mode it does not exist, so the name is ignored with a warning.
+func dropWorkspacesListTool(enabledTools []string, multi bool, logger *zap.Logger) []string {
+	var kept []string
+	for _, tool := range enabledTools {
+		if tool != server.ToolWorkspacesList {
+			kept = append(kept, tool)
+			continue
+		}
+		if !multi {
+			logger.Warn(server.ToolWorkspacesList+" only exists in multi-workspace mode (set "+provider.WorkspacesFileEnv+"); ignoring it in the enabled tools",
+				zap.String("context", "console"),
+			)
+		}
+	}
+	return kept
 }
