@@ -122,6 +122,61 @@ fi
 grep -q "load it manually" "$tmp/err" || fail "manual-load hint missing"
 "$script" >/dev/null  # recover to a loaded state
 
+# 7d. a rerun keeps settings that are not set in the shell, shell values win,
+# and --unset removes a kept value
+pv() { /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$1" "$plist" 2>/dev/null || true; }
+(
+  unset SLACK_MCP_ADD_MESSAGE_TOOL
+  SLACK_MCP_ENABLED_TOOLS="conversations_history,files_upload" SLACK_MCP_LOG_LEVEL=debug \
+    SLACK_MCP_CACHE_TTL=2h SLACK_MCP_FILES_UPLOAD_MAX_BYTES=1000 SLACK_MCP_REACTION_TOOL=true \
+    SLACK_MCP_MARK_TOOL=true SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS=.pem SLACK_MCP_APPROVALS_FILE=/x/y.json \
+    "$script" >/dev/null
+  [ "$(pv SLACK_MCP_ENABLED_TOOLS)" = "conversations_history,files_upload" ] || fail "new passthrough not written"
+  [ "$(pv SLACK_MCP_LOG_LEVEL)" = debug ] || fail "LOG_LEVEL"
+  [ "$(pv SLACK_MCP_CACHE_TTL)" = 2h ] || fail "CACHE_TTL"
+  [ "$(pv SLACK_MCP_FILES_UPLOAD_MAX_BYTES)" = 1000 ] || fail "MAX_BYTES"
+  [ "$(pv SLACK_MCP_REACTION_TOOL)" = true ] || fail "REACTION_TOOL"
+  [ "$(pv SLACK_MCP_MARK_TOOL)" = true ] || fail "MARK_TOOL"
+  [ "$(pv SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS)" = .pem ] || fail "DENY_EXTENSIONS"
+  [ "$(pv SLACK_MCP_APPROVALS_FILE)" = /x/y.json ] || fail "APPROVALS_FILE"
+  keyA="$(pv SLACK_MCP_API_KEY)"
+
+  # rerun with an empty shell: everything is kept, including the API key
+  "$script" >/dev/null
+  [ "$(pv SLACK_MCP_ENABLED_TOOLS)" = "conversations_history,files_upload" ] || fail "setting dropped on rerun"
+  [ "$(pv SLACK_MCP_LOG_LEVEL)" = debug ] || fail "LOG_LEVEL dropped on rerun"
+  [ "$(pv SLACK_MCP_CACHE_TTL)" = 2h ] || fail "CACHE_TTL dropped on rerun"
+  [ "$(pv SLACK_MCP_API_KEY)" = "$keyA" ] || fail "key changed on rerun"
+
+  # a shell value wins over the kept one
+  SLACK_MCP_LOG_LEVEL=info "$script" >/dev/null
+  [ "$(pv SLACK_MCP_LOG_LEVEL)" = info ] || fail "shell value did not override"
+  [ "$(pv SLACK_MCP_CACHE_TTL)" = 2h ] || fail "other kept value lost"
+
+  # --unset removes only the named values (both forms)
+  "$script" --unset SLACK_MCP_CACHE_TTL --unset=SLACK_MCP_LOG_LEVEL >/dev/null
+  [ -z "$(pv SLACK_MCP_CACHE_TTL)" ] || fail "--unset did not remove CACHE_TTL"
+  [ -z "$(pv SLACK_MCP_LOG_LEVEL)" ] || fail "--unset= did not remove LOG_LEVEL"
+  [ "$(pv SLACK_MCP_ENABLED_TOOLS)" = "conversations_history,files_upload" ] || fail "--unset removed too much"
+  # and the value stays removed on the next rerun
+  "$script" >/dev/null
+  [ -z "$(pv SLACK_MCP_CACHE_TTL)" ] || fail "removed value came back"
+
+  # dry-run shows kept values and writes nothing
+  before="$(cat "$plist")"
+  out="$("$script" --dry-run)"
+  echo "$out" | grep -q "conversations_history,files_upload" || fail "dry-run does not show kept value"
+  out="$("$script" --dry-run --unset SLACK_MCP_ENABLED_TOOLS)"
+  echo "$out" | grep -q "conversations_history" && fail "dry-run --unset still shows value"
+  [ "$(cat "$plist")" = "$before" ] || fail "dry-run changed plist"
+
+  # a name that is not a kept setting is refused
+  if "$script" --unset SLACK_MCP_API_KEY >/dev/null 2>"$tmp/err"; then fail "--unset of a non-setting accepted"; fi
+  grep -q "not a setting" "$tmp/err" || fail "--unset message"
+  if "$script" --unset >/dev/null 2>&1; then fail "--unset without a name accepted"; fi
+)
+SLACK_MCP_ADD_MESSAGE_TOOL=true "$script" >/dev/null  # back to the shared setup
+
 # 7c. paths with spaces and relative paths
 sp="$tmp/with space"; mkdir -p "$sp"
 cp "$CONFIG_FILE" "$sp/ws.json"; chmod 600 "$sp/ws.json"

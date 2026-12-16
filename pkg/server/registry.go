@@ -190,7 +190,8 @@ func (r *registry) activate(e *wsEntry, p *provider.ApiProvider) error {
 	defer r.actMu.Unlock()
 
 	var team, teamID, user, userID string
-	if ar, err := p.Slack().AuthTest(); err != nil {
+	// The answer the provider already has: no network call under actMu.
+	if ar, err := p.CachedAuth(); err != nil {
 		r.logger.Debug("auth.test answer unavailable for workspace info", zap.String("workspace", e.name), zap.Error(err))
 	} else if ar != nil {
 		team, teamID, user, userID = ar.Team, ar.TeamID, ar.User, ar.UserID

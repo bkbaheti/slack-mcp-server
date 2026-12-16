@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 	"github.com/korotovsky/slack-mcp-server/pkg/server"
@@ -32,9 +33,7 @@ func main() {
 	flag.BoolVar(&noCache, "no-cache", false, "Skip user/channel cache loading on startup for faster initialization. Lookups by #channel-name or @username will not work; use channel/user IDs instead.")
 	flag.Parse()
 
-	if enabledToolsFlag == "" {
-		enabledToolsFlag = os.Getenv("SLACK_MCP_ENABLED_TOOLS")
-	}
+	enabledToolsFlag = resolveEnabledTools(enabledToolsFlag)
 
 	var enabledTools []string
 	if enabledToolsFlag != "" {
@@ -52,10 +51,8 @@ func main() {
 	}
 	defer logger.Sync()
 
-	addMessageToolEnv := os.Getenv("SLACK_MCP_ADD_MESSAGE_TOOL")
-	err = validateToolConfig(addMessageToolEnv)
-	if err != nil {
-		logger.Fatal("error in SLACK_MCP_ADD_MESSAGE_TOOL",
+	if name, err := validateToolEnvs(); err != nil {
+		logger.Fatal("error in "+name,
 			zap.String("context", "console"),
 			zap.Error(err),
 		)
@@ -231,6 +228,41 @@ func newChannelsWatcher(p *provider.ApiProvider, once *sync.Once, logger *zap.Lo
 	}
 }
 
+// channelPolicyEnvs are the per-tool environment variables that hold a channel
+// policy (true, 1, or a comma separated list of channels).
+var channelPolicyEnvs = []string{
+	"SLACK_MCP_ADD_MESSAGE_TOOL",
+	"SLACK_MCP_FILES_UPLOAD_TOOL",
+	"SLACK_MCP_DELETE_MESSAGE_TOOL",
+	"SLACK_MCP_DRAFTS_TOOL",
+}
+
+// validateToolEnvs checks every channel policy variable. On an error it
+// returns the name of the variable that is wrong.
+func validateToolEnvs() (string, error) {
+	for _, name := range channelPolicyEnvs {
+		if err := validateToolConfig(os.Getenv(name)); err != nil {
+			return name, err
+		}
+	}
+	return "", nil
+}
+
+// resolveEnabledTools returns the enabled tools list: the flag when given,
+// else SLACK_MCP_ENABLED_TOOLS. A flag with an empty variable also sets the
+// variable, because the handlers check the variable and must agree with the
+// tools that were registered.
+func resolveEnabledTools(flagValue string) string {
+	const env = "SLACK_MCP_ENABLED_TOOLS"
+	if flagValue == "" {
+		return os.Getenv(env)
+	}
+	if os.Getenv(env) == "" {
+		_ = os.Setenv(env, flagValue)
+	}
+	return flagValue
+}
+
 func validateToolConfig(config string) error {
 	if config == "" || config == "true" || config == "1" {
 		return nil
@@ -383,7 +415,14 @@ func getConsoleLevelEncoder(useColors bool) zapcore.LevelEncoder {
 
 // serveHTTP listens on addr and serves handler until the server fails.
 func serveHTTP(addr string, handler http.Handler) error {
-	return (&http.Server{Addr: addr, Handler: handler}).ListenAndServe()
+	return newHTTPServer(addr, handler).ListenAndServe()
+}
+
+// newHTTPServer limits how long a client may take to send its request headers.
+// There is no read or write timeout: SSE and streamable HTTP responses stay
+// open for as long as the client listens.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 }
 
 // dropWorkspacesListTool takes workspaces_list out of an enabled-tools list.

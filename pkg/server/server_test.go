@@ -17,7 +17,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func TestShouldAddTool_ReadOnly_EmptyEnabledTools(t *testing.T) {
+func TestUnitShouldAddToolReadOnlyEmptyEnabledTools(t *testing.T) {
 	t.Run("all read-only tools registered with empty enabledTools", func(t *testing.T) {
 		readOnlyTools := []string{
 			ToolConversationsHistory,
@@ -43,7 +43,7 @@ func TestShouldAddTool_ReadOnly_EmptyEnabledTools(t *testing.T) {
 	})
 }
 
-func TestShouldAddTool_ReadOnly_ExplicitEnabledTools(t *testing.T) {
+func TestUnitShouldAddToolReadOnlyExplicitEnabledTools(t *testing.T) {
 	tests := []struct {
 		name         string
 		toolName     string
@@ -78,7 +78,7 @@ func TestShouldAddTool_ReadOnly_ExplicitEnabledTools(t *testing.T) {
 	}
 }
 
-func TestShouldAddTool_SingleToolEnabled(t *testing.T) {
+func TestUnitShouldAddToolSingleToolEnabled(t *testing.T) {
 	enabledTools := []string{ToolChannelsList}
 
 	for _, tool := range ValidToolNames {
@@ -91,10 +91,11 @@ func TestShouldAddTool_SingleToolEnabled(t *testing.T) {
 	}
 }
 
-func TestValidToolNames(t *testing.T) {
+func TestUnitValidToolNames(t *testing.T) {
 	t.Run("ValidToolNames contains all expected tools", func(t *testing.T) {
 		expectedTools := map[string]bool{
 			ToolDraftsCreate:                true,
+			ToolFilesUpload:                 true,
 			ToolDraftsList:                  true,
 			ToolDraftsDelete:                true,
 			ToolConversationsHistory:        true,
@@ -131,6 +132,12 @@ func TestValidToolNames(t *testing.T) {
 	})
 
 	t.Run("constants match their string values", func(t *testing.T) {
+		assert.Equal(t, "drafts_create", ToolDraftsCreate)
+		assert.Equal(t, "drafts_list", ToolDraftsList)
+		assert.Equal(t, "drafts_delete", ToolDraftsDelete)
+		assert.Equal(t, "files_upload", ToolFilesUpload)
+		assert.Equal(t, "conversations_update_message", ToolConversationsUpdateMessage)
+		assert.Equal(t, "conversations_delete_message", ToolConversationsDeleteMessage)
 		assert.Equal(t, "conversations_history", ToolConversationsHistory)
 		assert.Equal(t, "conversations_replies", ToolConversationsReplies)
 		assert.Equal(t, "conversations_add_message", ToolConversationsAddMessage)
@@ -156,7 +163,7 @@ func TestValidToolNames(t *testing.T) {
 	})
 }
 
-func TestValidateEnabledTools(t *testing.T) {
+func TestUnitValidateEnabledTools(t *testing.T) {
 	t.Run("empty list is valid", func(t *testing.T) {
 		err := ValidateEnabledTools([]string{})
 		assert.NoError(t, err)
@@ -217,7 +224,7 @@ func setEnv(key, value string) func() {
 	}
 }
 
-func TestShouldAddTool_WriteTool_AddMessage(t *testing.T) {
+func TestUnitShouldAddToolWriteToolAddMessage(t *testing.T) {
 	t.Run("empty enabledTools and empty env var - not registered", func(t *testing.T) {
 		cleanup := setEnv("SLACK_MCP_ADD_MESSAGE_TOOL", "")
 		defer cleanup()
@@ -259,7 +266,7 @@ func TestShouldAddTool_WriteTool_AddMessage(t *testing.T) {
 	})
 }
 
-func TestShouldAddTool_WriteTool_Reactions(t *testing.T) {
+func TestUnitShouldAddToolWriteToolReactions(t *testing.T) {
 	t.Run("empty enabledTools and no env var - not registered", func(t *testing.T) {
 		cleanup := setEnv("SLACK_MCP_REACTION_TOOL", "")
 		defer cleanup()
@@ -291,7 +298,7 @@ func TestShouldAddTool_WriteTool_Reactions(t *testing.T) {
 	})
 }
 
-func TestShouldAddTool_WriteTool_Attachment(t *testing.T) {
+func TestUnitShouldAddToolWriteToolAttachment(t *testing.T) {
 	t.Run("empty enabledTools and no env var - not registered", func(t *testing.T) {
 		cleanup := setEnv("SLACK_MCP_ATTACHMENT_TOOL", "")
 		defer cleanup()
@@ -354,7 +361,7 @@ func setupMCPClientServer(t *testing.T, opts []server.ServerOption, toolHandler 
 	return c
 }
 
-func TestIntegrationErrorRecoveryMiddleware(t *testing.T) {
+func TestUnitIntegrationErrorRecoveryMiddleware(t *testing.T) {
 	logger := zap.NewNop()
 
 	t.Run("handler error is converted to isError tool result", func(t *testing.T) {
@@ -416,7 +423,7 @@ func TestIntegrationErrorRecoveryMiddleware(t *testing.T) {
 	})
 }
 
-func TestShouldAddTool_Matrix(t *testing.T) {
+func TestUnitShouldAddToolMatrix(t *testing.T) {
 	// Test the complete matrix from the plan:
 	// | ENABLED_TOOLS | TOOL_ENV_VAR | Result |
 	// |---------------|--------------|--------|

@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Build slack-mcp-server and run it as a per-user launchd service (macOS only).
 #
-# Usage: scripts/install-local.sh [--show-key] [--dry-run] [--uninstall]
+# Usage: scripts/install-local.sh [--show-key] [--dry-run] [--uninstall] [--unset NAME]...
+#
+# Settings: every variable in PASSTHROUGH below is written to the plist when it
+# is set in your shell. When it is not set, the value in the existing plist is
+# kept, so a rerun never drops a setting. To remove a kept value, rerun with
+# --unset NAME (repeat it for several names).
 #
 # Environment overrides:
 #   PREFIX             install dir for the binary   (default: $HOME/.local/bin)
@@ -36,21 +41,54 @@ DOMAIN="gui/$(id -u)"
 SHOW_KEY=0
 DRY_RUN=0
 UNINSTALL=0
+UNSET_NAMES=" "
+
+# Variables that go from your shell into the service. A variable that is not
+# set in the shell keeps its value from the existing plist.
+PASSTHROUGH=(
+  SLACK_MCP_ADD_MESSAGE_TOOL SLACK_MCP_ATTACHMENT_TOOL SLACK_MCP_FILES_UPLOAD_TOOL
+  SLACK_MCP_DELETE_MESSAGE_TOOL SLACK_MCP_DRAFTS_TOOL SLACK_MCP_ADD_MESSAGE_MARK
+  SLACK_MCP_ADD_MESSAGE_UNFURLING SLACK_MCP_REACTION_TOOL SLACK_MCP_MARK_TOOL
+  SLACK_MCP_ENABLED_TOOLS SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS
+  SLACK_MCP_FILES_UPLOAD_MAX_BYTES SLACK_MCP_APPROVALS_FILE SLACK_MCP_LOG_LEVEL
+  SLACK_MCP_CACHE_TTL
+)
+
+is_passthrough() {
+  local v
+  for v in "${PASSTHROUGH[@]}"; do
+    [ "$v" = "$1" ] && return 0
+  done
+  return 1
+}
 
 die() { echo "error: $*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
-for arg in "$@"; do
-  case "$arg" in
+add_unset() {
+  [ -n "$1" ] || die "--unset needs a variable name"
+  is_passthrough "$1" || die "--unset: $1 is not a setting this script keeps (${PASSTHROUGH[*]})"
+  UNSET_NAMES="$UNSET_NAMES$1 "
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
     --show-key) SHOW_KEY=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --uninstall) UNINSTALL=1 ;;
+    --unset)
+      [ $# -ge 2 ] || die "--unset needs a variable name"
+      shift
+      add_unset "$1"
+      ;;
+    --unset=*) add_unset "${1#--unset=}" ;;
     -h | --help) usage; exit 0 ;;
-    *) usage >&2; die "unknown argument: $arg" ;;
+    *) usage >&2; die "unknown argument: $1" ;;
   esac
+  shift
 done
 
 [ "$(uname -s)" = "Darwin" ] || die "install-local only supports macOS (launchd)"
@@ -170,6 +208,16 @@ env_entry() { # name value
   printf '    <key>%s</key>\n    <string>%s</string>\n' "$1" "$(xml_escape "$2")"
 }
 
+# passthrough_value prints the value of a setting: from the shell when set
+# there, else the one in the existing plist, unless it was named in --unset.
+passthrough_value() { # name
+  if [ -n "${!1:-}" ]; then
+    printf '%s' "${!1}"
+  elif [ -f "$PLIST" ] && [[ "$UNSET_NAMES" != *" $1 "* ]]; then
+    /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$1" "$PLIST" 2>/dev/null || true
+  fi
+}
+
 render_plist() { # api-key-to-embed
   cat <<PLIST_HEAD
 <?xml version="1.0" encoding="UTF-8"?>
@@ -191,12 +239,11 @@ $(env_entry SLACK_MCP_HOST 127.0.0.1)
 $(env_entry SLACK_MCP_PORT "$PORT")
 $(env_entry SLACK_MCP_API_KEY "$1")
 PLIST_HEAD
-  local v
-  for v in SLACK_MCP_ADD_MESSAGE_TOOL SLACK_MCP_ATTACHMENT_TOOL SLACK_MCP_FILES_UPLOAD_TOOL \
-    SLACK_MCP_DELETE_MESSAGE_TOOL SLACK_MCP_DRAFTS_TOOL SLACK_MCP_ADD_MESSAGE_MARK \
-    SLACK_MCP_ADD_MESSAGE_UNFURLING; do
-    if [ -n "${!v:-}" ]; then
-      env_entry "$v" "${!v}"
+  local v val
+  for v in "${PASSTHROUGH[@]}"; do
+    val="$(passthrough_value "$v")"
+    if [ -n "$val" ]; then
+      env_entry "$v" "$val"
     fi
   done
   cat <<PLIST_TAIL

@@ -23,7 +23,10 @@ Run the script again to rebuild and restart. It restarts with `launchctl kicksta
 | `--dry-run` | Print the plist and the commands, and change nothing. |
 | `--uninstall` | Stop the service and remove the plist. The binary and the workspaces file stay. |
 | `PREFIX`, `CONFIG_FILE`, `LAUNCH_AGENTS_DIR`, `LOG_DIR`, `SLACK_MCP_PORT` | Override the install directory, workspaces file, plist directory, log directory and port. |
-| `SLACK_MCP_ADD_MESSAGE_TOOL`, `SLACK_MCP_ATTACHMENT_TOOL`, `SLACK_MCP_FILES_UPLOAD_TOOL`, `SLACK_MCP_DELETE_MESSAGE_TOOL`, `SLACK_MCP_DRAFTS_TOOL`, `SLACK_MCP_ADD_MESSAGE_MARK`, `SLACK_MCP_ADD_MESSAGE_UNFURLING` | Copied into the plist when set in your shell. |
+| `--unset NAME` | Remove a kept setting (see below) from the plist. Repeat it for more names. |
+| `SLACK_MCP_ADD_MESSAGE_TOOL`, `SLACK_MCP_ATTACHMENT_TOOL`, `SLACK_MCP_FILES_UPLOAD_TOOL`, `SLACK_MCP_DELETE_MESSAGE_TOOL`, `SLACK_MCP_DRAFTS_TOOL`, `SLACK_MCP_ADD_MESSAGE_MARK`, `SLACK_MCP_ADD_MESSAGE_UNFURLING`, `SLACK_MCP_REACTION_TOOL`, `SLACK_MCP_MARK_TOOL`, `SLACK_MCP_ENABLED_TOOLS`, `SLACK_MCP_FILES_UPLOAD_DENY_EXTENSIONS`, `SLACK_MCP_FILES_UPLOAD_MAX_BYTES`, `SLACK_MCP_APPROVALS_FILE`, `SLACK_MCP_LOG_LEVEL`, `SLACK_MCP_CACHE_TTL` | Written into the plist when set in your shell. When not set, the value already in the plist is kept. |
+
+These settings are kept between runs: a rerun without a variable does not drop it, and a variable set in your shell replaces the kept value. To remove one, run `scripts/install-local.sh --unset SLACK_MCP_ENABLED_TOOLS` (once; it stays removed). The workspaces file and port are not kept this way: they come from `CONFIG_FILE` and `SLACK_MCP_PORT` on every run.
 
 With `make`, pass options as `make install-local ARGS=--show-key`. Test the script with `scripts/install-local_test.sh` (it uses a temp directory and a fake `launchctl`).
 

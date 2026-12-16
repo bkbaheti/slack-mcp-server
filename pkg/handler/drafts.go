@@ -237,7 +237,8 @@ func (dh *DraftsHandler) uploadFilePrivately(ctx context.Context, name string, f
 		return "", err
 	}
 	req.ContentLength = size
-	resp, err := dh.httpDo(req, nil)
+	client, _ := dh.apiProvider.UploadHTTP()
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("uploading %s: %w", name, err)
 	}
@@ -503,6 +504,13 @@ func (dh *DraftsHandler) DraftsCreateHandler(ctx context.Context, request mcp.Ca
 		return nil, err
 	}
 
+	// Replacing deletes the old draft for good: ask first, before any upload.
+	if replace != nil {
+		if err := dh.confirmDraftChange(ctx, draftReplace, replace); err != nil {
+			return nil, err
+		}
+	}
+
 	fileIDs := splitList(request.GetString("file_ids", ""))
 	type uploaded struct {
 		ID   string `json:"file_id"`
@@ -663,12 +671,36 @@ func (dh *DraftsHandler) DraftsListHandler(ctx context.Context, request mcp.Call
 
 // DraftsDeleteHandler deletes one unsent draft. Files attached to it are kept.
 func (dh *DraftsHandler) DraftsDeleteHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if _, err := draftsToolConfig(); err != nil {
+	config, err := draftsToolConfig()
+	if err != nil {
 		return nil, err
 	}
 	draftID := strings.TrimSpace(request.GetString("draft_id", ""))
 	if !strings.HasPrefix(draftID, "Dr") {
 		return nil, errors.New("draft_id is required (from drafts_list)")
+	}
+	// Look the draft up first: its channel must pass the channel policy, and
+	// the user is shown what is deleted.
+	drafts, err := dh.listActiveDrafts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var draft map[string]any
+	for _, d := range drafts {
+		if d["id"] == draftID {
+			draft = d
+			break
+		}
+	}
+	if draft == nil {
+		return nil, fmt.Errorf("draft_id %q is not an unsent draft (use drafts_list)", draftID)
+	}
+	channelID, _ := draftDestination(draft)
+	if !isChannelAllowedForConfig(channelID, config) {
+		return nil, fmt.Errorf("drafts_delete is not allowed for channel %q by SLACK_MCP_DRAFTS_TOOL", channelID)
+	}
+	if err := dh.confirmDraftChange(ctx, draftDelete, draft); err != nil {
+		return nil, err
 	}
 	if err := dh.deleteDraft(ctx, draftID); err != nil {
 		return nil, err
@@ -678,3 +710,102 @@ func (dh *DraftsHandler) DraftsDeleteHandler(ctx context.Context, request mcp.Ca
 }
 
 var errNoBrowserSession = errors.New("this workspace has no browser session (xoxc token and xoxd cookie), which drafts need: add xoxc_token and xoxd_token for it, or in single-workspace mode set SLACK_MCP_SESSION_CREDS_COMMAND")
+
+// draftChange describes what the confirmation of a draft change says and
+// what each outcome is called.
+type draftChange struct {
+	verb      string // "Delete" or "Replace", the dialog's first word
+	yes       string // the decision that goes ahead
+	notDone   string // "deleted" or "replaced", for the no-answer message
+	yesOption string
+}
+
+var (
+	draftDelete  = draftChange{verb: "Delete", yes: "delete", notDone: "deleted", yesOption: "delete: delete the draft for good."}
+	draftReplace = draftChange{verb: "Replace", yes: "replace", notDone: "replaced", yesOption: "replace: delete the draft and save the new one."}
+)
+
+const errDraftKept = "The user kept the draft. Do not retry."
+
+// confirmDraftChange asks the user before an unsent draft is deleted or
+// replaced. A client that cannot ask is not asked: the env opt-in is the
+// consent, like for conversations_delete_message. The draft text is shown in
+// the dialog and never logged.
+func (dh *DraftsHandler) confirmDraftChange(ctx context.Context, c draftChange, draft map[string]any) error {
+	if !dh.ui.SupportsElicitation(ctx) {
+		return nil
+	}
+	res, err := askHuman(ctx, dh.ui, dh.buildDraftChangeElicitation(ctx, c, draft))
+	if err != nil {
+		dh.logger.Warn("draft confirmation dialog failed", zap.Error(err))
+		return fmt.Errorf("No confirmation was given; the draft was not %s. Do not retry it now.", c.notDone)
+	}
+	switch yesNoDecision(res, c.yes) {
+	case c.yes:
+		return nil
+	case decisionNoAnswer:
+		return fmt.Errorf("No confirmation was given; the draft was not %s. Do not retry it now.", c.notDone)
+	default:
+		return errors.New(errDraftKept)
+	}
+}
+
+// yesNoDecision turns a dialog answer into yes or deleteDecisionKeep. Only an
+// explicit accept with the yes decision goes ahead; a cancel, or no answer,
+// is decisionNoAnswer because nobody said no.
+func yesNoDecision(res *mcp.ElicitationResult, yes string) string {
+	if res == nil || res.Action == mcp.ElicitationResponseActionCancel {
+		return decisionNoAnswer
+	}
+	if res.Action != mcp.ElicitationResponseActionAccept {
+		return deleteDecisionKeep
+	}
+	if content, ok := res.Content.(map[string]any); ok {
+		if d, _ := content["decision"].(string); d == yes {
+			return yes
+		}
+	}
+	return deleteDecisionKeep
+}
+
+// buildDraftChangeElicitation writes the dialog. Claude Code shows only the
+// first three lines: what happens and where, and the start of the draft.
+func (dh *DraftsHandler) buildDraftChangeElicitation(ctx context.Context, c draftChange, draft map[string]any) mcp.ElicitationRequest {
+	channelID, threadTS := draftDestination(draft)
+	line1 := c.verb + " your draft in " + channelLabelFor(dh.apiProvider, channelID)
+	if threadTS != "" {
+		line1 += " (thread " + printable(threadTS) + ")"
+	}
+	if _, teamName := dh.teamInfo.get(ctx, dh.apiProvider, dh.logger); teamName != "" {
+		line1 += " in " + printable(teamName)
+	}
+
+	var b strings.Builder
+	b.WriteString(line1 + "?\n")
+	fmt.Fprintf(&b, "Text: %q\n", printable(richTextPreview(draft["blocks"], 120)))
+	if ids, _ := draft["file_ids"].([]any); len(ids) > 0 {
+		fmt.Fprintf(&b, "Attached files: %d (kept in Slack)\n", len(ids))
+	} else {
+		b.WriteString("Attached files: none\n")
+	}
+	b.WriteString("\nOptions for decision:\n")
+	b.WriteString("- " + c.yesOption + "\n")
+	b.WriteString("- keep: do not change it.\n")
+
+	return mcp.ElicitationRequest{Params: mcp.ElicitationParams{
+		Message: b.String(),
+		RequestedSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"decision": map[string]any{
+					"type":        "string",
+					"title":       "Decision",
+					"description": c.yes + " or keep",
+					"enum":        []string{c.yes, deleteDecisionKeep},
+					"default":     deleteDecisionKeep,
+				},
+			},
+			"required": []string{"decision"},
+		},
+	}}
+}

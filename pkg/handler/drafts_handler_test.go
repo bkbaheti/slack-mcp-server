@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,7 @@ type fakeDraftsSlack struct {
 	uploadBody  string
 	uploadLen   int64
 	uploadCount int
+	draftsList  string // answer of drafts.list; empty means no drafts
 	srv         *httptest.Server
 }
 
@@ -59,7 +61,11 @@ func newFakeDraftsSlack(t *testing.T) *fakeDraftsSlack {
 		case "/files.completeUploadExternal", "/files.info", "/drafts.delete":
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		case "/drafts.list":
-			_, _ = w.Write([]byte(`{"ok":true,"drafts":[]}`))
+			list := f.draftsList
+			if list == "" {
+				list = "[]"
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"drafts":` + list + `}`))
 		case "/drafts.create":
 			_, _ = w.Write([]byte(`{"ok":true,"draft":{"id":"Dr1","blocks":[]}}`))
 		default:
@@ -347,8 +353,8 @@ func TestUnitDraftsCreateAsksOnlyForFilesNotYetApproved(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, e.ui.asked, 1)
 	msg := e.ui.asked[0].Params.Message
-	assert.Contains(t, msg, "File 1: "+a+", 1 bytes  [already approved]")
-	assert.Contains(t, msg, "File 2: "+b+", 1 bytes  [needs approval]")
+	assert.Contains(t, msg, "File 1: "+strconv.Quote(a)+", 1 bytes  [already approved]")
+	assert.Contains(t, msg, "File 2: "+strconv.Quote(b)+", 1 bytes  [needs approval]")
 }
 
 func TestUnitDraftsCreateNoProjectCannotSaveApprovals(t *testing.T) {
@@ -587,4 +593,139 @@ func TestUnitDraftsApprovalLogCarriesChannelPathAndSize(t *testing.T) {
 	assert.Equal(t, []any{p}, ctxMap["paths"])
 	assert.Equal(t, []any{int64(4)}, ctxMap["sizes"])
 	assert.NotContains(t, fmt.Sprint(ctxMap), "data")
+}
+
+// draftJSON is one unsent draft of private text in the channel.
+func draftJSON(id, channel, text string) string {
+	return `[{"id":"` + id + `","destinations":[{"channel_id":"` + channel + `"}],"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"` + text + `"}]}]}]}]`
+}
+
+func (e *draftsEnv) deleteDraftCall(id string) (*mcp.CallToolResult, error) {
+	return e.dh.DraftsDeleteHandler(context.Background(), callToolRequest(map[string]any{"draft_id": id}))
+}
+
+func (e *draftsEnv) called(path string) bool {
+	e.slack.mu.Lock()
+	defer e.slack.mu.Unlock()
+	for _, c := range e.slack.calls {
+		if c == path {
+			return true
+		}
+	}
+	return false
+}
+
+func TestUnitDraftsDeleteLooksUpDraftFirst(t *testing.T) {
+	e := newDraftsEnv(t)
+	e.ui.supports = false
+	_, err := e.deleteDraftCall("Dr404")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not an unsent draft")
+	assert.False(t, e.called("/drafts.delete"))
+}
+
+func TestUnitDraftsDeleteAppliesChannelPolicy(t *testing.T) {
+	for _, cfg := range []string{"C999", "!C123"} {
+		e := newDraftsEnv(t)
+		t.Setenv(envDraftsTool, cfg)
+		e.slack.draftsList = draftJSON("Dr1", "C123", "hi")
+		_, err := e.deleteDraftCall("Dr1")
+		require.Error(t, err, cfg)
+		assert.Contains(t, err.Error(), "not allowed for channel", cfg)
+		assert.False(t, e.called("/drafts.delete"), cfg)
+		assert.Empty(t, e.ui.asked, cfg)
+	}
+}
+
+func TestUnitDraftsDeleteConfirmationDialog(t *testing.T) {
+	e := newDraftsEnv(t)
+	e.slack.draftsList = draftJSON("Dr1", "C123", "Dear team,\\nline two "+strings.Repeat("w", 200))
+	e.ui.answer = accept(map[string]any{"decision": "delete"})
+
+	res, err := e.deleteDraftCall("Dr1")
+	require.NoError(t, err)
+	assert.Contains(t, resultText(t, res), `"deleted":true`)
+	require.Len(t, e.ui.asked, 1)
+	req := e.ui.asked[0]
+	lines := strings.Split(req.Params.Message, "\n")
+	assert.Equal(t, "Delete your draft in C123 in Acme?", lines[0])
+	assert.True(t, strings.HasPrefix(lines[1], `Text: "Dear team,`), lines[1])
+	assert.LessOrEqual(t, len([]rune(lines[1])), len(`Text: ""`)+121+2)
+	props := schemaProps(t, req)
+	assert.Equal(t, []string{"delete", "keep"}, enumOf(t, props, "decision"))
+	assert.Equal(t, "keep", props["decision"].(map[string]any)["default"])
+	assert.True(t, e.called("/drafts.delete"))
+}
+
+func TestUnitDraftsDeleteConfirmationAnswers(t *testing.T) {
+	tests := []struct {
+		name    string
+		answer  func(mcp.ElicitationRequest) (*mcp.ElicitationResult, error)
+		wantErr string
+	}{
+		{"decline", respond(mcp.ElicitationResponseActionDecline), "The user kept the draft. Do not retry."},
+		{"keep", accept(map[string]any{"decision": "keep"}), "The user kept the draft. Do not retry."},
+		{"garbage", accept(map[string]any{"decision": "sure"}), "The user kept the draft. Do not retry."},
+		{"cancel", respond(mcp.ElicitationResponseActionCancel), "No confirmation was given; the draft was not deleted. Do not retry it now."},
+		{"error", func(mcp.ElicitationRequest) (*mcp.ElicitationResult, error) { return nil, errors.New("boom") }, "No confirmation was given; the draft was not deleted. Do not retry it now."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newDraftsEnv(t)
+			e.slack.draftsList = draftJSON("Dr1", "C123", "hi")
+			e.ui.answer = tt.answer
+			_, err := e.deleteDraftCall("Dr1")
+			require.Error(t, err)
+			assert.Equal(t, tt.wantErr, err.Error())
+			assert.False(t, e.called("/drafts.delete"))
+		})
+	}
+}
+
+func TestUnitDraftsDeleteWithoutElicitationProceeds(t *testing.T) {
+	e := newDraftsEnv(t)
+	e.ui.supports = false
+	e.slack.draftsList = draftJSON("Dr1", "C123", "hi")
+	_, err := e.deleteDraftCall("Dr1")
+	require.NoError(t, err)
+	assert.True(t, e.called("/drafts.delete"))
+	assert.Empty(t, e.ui.asked)
+}
+
+func TestUnitDraftsReplaceAsksBeforeUploadingOrDeleting(t *testing.T) {
+	e := newDraftsEnv(t)
+	e.slack.draftsList = draftJSON("Dr1", "C123", "old words")
+	e.ui.answer = respond(mcp.ElicitationResponseActionDecline)
+	_, err := e.create(map[string]any{"replace_draft_id": "Dr1", "text": "new"})
+	require.Error(t, err)
+	assert.Equal(t, "The user kept the draft. Do not retry.", err.Error())
+	require.Len(t, e.ui.asked, 1)
+	assert.Equal(t, "Replace your draft in C123 in Acme?", strings.Split(e.ui.asked[0].Params.Message, "\n")[0])
+	assert.False(t, e.called("/drafts.delete"))
+	assert.False(t, e.called("/drafts.create"))
+
+	e.ui.answer = accept(map[string]any{"decision": "replace"})
+	_, err = e.create(map[string]any{"replace_draft_id": "Dr1", "text": "new"})
+	require.NoError(t, err)
+	assert.True(t, e.called("/drafts.delete"))
+	assert.True(t, e.called("/drafts.create"))
+
+	e.ui.answer = respond(mcp.ElicitationResponseActionCancel)
+	_, err = e.create(map[string]any{"replace_draft_id": "Dr1", "text": "new"})
+	require.Error(t, err)
+	assert.Equal(t, "No confirmation was given; the draft was not replaced. Do not retry it now.", err.Error())
+}
+
+func TestUnitDraftsDeleteNeverLogsThePreview(t *testing.T) {
+	e := newDraftsEnv(t)
+	core, logs := observer.New(zap.DebugLevel)
+	e.dh.logger = zap.New(core)
+	e.slack.draftsList = draftJSON("Dr1", "C123", "SECRET DRAFT WORDS")
+	e.ui.answer = respond(mcp.ElicitationResponseActionDecline)
+	_, _ = e.deleteDraftCall("Dr1")
+	e.ui.answer = func(mcp.ElicitationRequest) (*mcp.ElicitationResult, error) { return nil, errors.New("boom") }
+	_, _ = e.deleteDraftCall("Dr1")
+	for _, entry := range logs.All() {
+		assert.NotContains(t, fmt.Sprint(entry.Message, entry.ContextMap()), "SECRET DRAFT WORDS")
+	}
 }

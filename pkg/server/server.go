@@ -890,6 +890,9 @@ func buildLoggerMiddleware(logger *zap.Logger) server.ToolHandlerMiddleware {
 var redactedArguments = map[string][]string{
 	ToolFilesUpload:  {"content", "initial_comment"},
 	ToolDraftsCreate: {"text"},
+
+	ToolConversationsAddMessage:    {"text", "blocks"},
+	ToolConversationsUpdateMessage: {"text", "blocks"},
 }
 
 // redactedLogParams returns a copy of the call parameters that is safe to log:

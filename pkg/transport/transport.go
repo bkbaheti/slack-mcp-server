@@ -334,6 +334,20 @@ func detectBrowserFromUserAgent(userAgent string) utls.ClientHelloID {
 	return utls.HelloChrome_Auto
 }
 
+// UploadTimeout is the total time a file upload may take. A 25 MiB upload on
+// a slow link does not fit in the 30 s of normal API calls; the request
+// context still bounds it.
+const UploadTimeout = 15 * time.Minute
+
+// ForUpload returns a copy of client for file uploads: same transport (proxy,
+// TLS, user agent, cookies), but a longer total timeout. The original is not
+// changed.
+func ForUpload(client *http.Client) *http.Client {
+	c := *client
+	c.Timeout = UploadTimeout
+	return &c
+}
+
 // ErrInvalidConfig marks a configuration error that retrying cannot fix.
 var ErrInvalidConfig = errors.New("invalid configuration")
 

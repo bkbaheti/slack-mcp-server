@@ -277,6 +277,10 @@ type MCPSlackClient struct {
 	slackClient *slack.Client
 	edgeClient  *edge.Client
 
+	// uploadSlackClient is slackClient with a long total timeout, for files.
+	uploadSlackClient *slack.Client
+	uploadHTTPClient  *http.Client
+
 	authResponse *slack.AuthTestResponse
 	authProvider auth.Provider
 
@@ -358,6 +362,12 @@ func NewMCPSlackClient(authProvider auth.Provider, logger *zap.Logger) (*MCPSlac
 		slack.OptionAPIURL(authResp.URL+"api/"),
 	)
 
+	uploadHTTPClient := transport.ForUpload(httpClient)
+	uploadSlackClient := slack.New(authProvider.SlackToken(),
+		slack.OptionHTTPClient(uploadHTTPClient),
+		slack.OptionAPIURL(authResp.URL+"api/"),
+	)
+
 	edgeClient, err := edge.NewWithInfo(authResponse, authProvider,
 		edge.OptionHTTPClient(httpClient),
 	)
@@ -376,16 +386,19 @@ func NewMCPSlackClient(authProvider auth.Provider, logger *zap.Logger) (*MCPSlac
 	isBotToken := strings.HasPrefix(token, "xoxb-") || strings.HasPrefix(token, "xoxe.xoxb-")
 
 	return &MCPSlackClient{
-		slackClient:  slackClient,
-		edgeClient:   edgeClient,
-		authResponse: authResponse,
-		authProvider: authProvider,
-		isEnterprise: isEnterprise,
-		isOAuth:      isOAuth,
-		isBotToken:   isBotToken,
-		teamEndpoint: authResp.URL,
-		httpClient:   httpClient,
-		hasCookie:    len(authProvider.Cookies()) > 0,
+		slackClient: slackClient,
+		edgeClient:  edgeClient,
+
+		uploadSlackClient: uploadSlackClient,
+		uploadHTTPClient:  uploadHTTPClient,
+		authResponse:      authResponse,
+		authProvider:      authProvider,
+		isEnterprise:      isEnterprise,
+		isOAuth:           isOAuth,
+		isBotToken:        isBotToken,
+		teamEndpoint:      authResp.URL,
+		httpClient:        httpClient,
+		hasCookie:         len(authProvider.Cookies()) > 0,
 	}, nil
 }
 
@@ -592,6 +605,9 @@ func (c *MCPSlackClient) GetFileContext(ctx context.Context, downloadURL string,
 }
 
 func (c *MCPSlackClient) UploadFileContext(ctx context.Context, params slack.UploadFileParameters) (*slack.FileSummary, error) {
+	if c.uploadSlackClient != nil {
+		return c.uploadSlackClient.UploadFileContext(ctx, params)
+	}
 	return c.slackClient.UploadFileContext(ctx, params)
 }
 
@@ -1660,6 +1676,26 @@ func (ap *ApiProvider) BrowserSession() (xoxc, xoxd string) {
 func (ap *ApiProvider) SessionHTTP() (client *http.Client, hasCookie bool) {
 	if c, ok := ap.client.(*MCPSlackClient); ok && c != nil && c.httpClient != nil {
 		return c.httpClient, c.hasCookie
+	}
+	return http.DefaultClient, false
+}
+
+// CachedAuth returns the auth.test answer the provider got when it started.
+// It never calls Slack for a real client, so it is safe to use under a lock.
+// Other clients (demo, tests) answer through AuthTest.
+func (ap *ApiProvider) CachedAuth() (*slack.AuthTestResponse, error) {
+	if c, ok := ap.client.(*MCPSlackClient); ok && c != nil && !c.demo && c.authResponse != nil {
+		return c.authResponse, nil
+	}
+	return ap.client.AuthTest()
+}
+
+// UploadHTTP is SessionHTTP for file uploads: the same client with a long
+// total timeout, so a large upload is bounded by its request context and not
+// cut off after 30 seconds.
+func (ap *ApiProvider) UploadHTTP() (client *http.Client, hasCookie bool) {
+	if c, ok := ap.client.(*MCPSlackClient); ok && c != nil && c.uploadHTTPClient != nil {
+		return c.uploadHTTPClient, c.hasCookie
 	}
 	return http.DefaultClient, false
 }

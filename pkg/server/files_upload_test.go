@@ -400,3 +400,16 @@ func TestUnitFilesUploadNeverLogsContent(t *testing.T) {
 func (f fakeSlack) AuthTestContext(context.Context) (*slack.AuthTestResponse, error) {
 	return f.AuthTest()
 }
+
+func TestUnitRedactedLogParamsHidesMessageTextAndBlocks(t *testing.T) {
+	for _, tool := range []string{ToolConversationsAddMessage, ToolConversationsUpdateMessage} {
+		var p mcp.CallToolParams
+		p.Name = tool
+		p.Arguments = map[string]any{"channel_id": "C1", "ts": "1.2", "text": "PRIVATE-TEXT", "blocks": `[{"text":"PRIVATE-BLOCK"}]`}
+		raw, err := json.Marshal(redactedLogParams(p))
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), "PRIVATE-TEXT", tool)
+		assert.NotContains(t, string(raw), "PRIVATE-BLOCK", tool)
+		assert.Contains(t, string(raw), "C1", tool)
+	}
+}
