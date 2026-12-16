@@ -3,9 +3,13 @@ package provider
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/korotovsky/slack-mcp-server/pkg/transport"
 	"github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -155,4 +159,33 @@ func TestUnitPatchUser(t *testing.T) {
 		assert.Equal(t, "alice_new", snapshot.Users["U001"].Name)
 		assert.Equal(t, "U001", snapshot.UsersInv["alice_new"])
 	})
+}
+
+func TestUnitUploadHTTPHasLongTimeoutAndSessionHTTPDoesNot(t *testing.T) {
+	normal := &http.Client{Timeout: 30 * time.Second}
+	c := &MCPSlackClient{httpClient: normal, uploadHTTPClient: transport.ForUpload(normal)}
+	ap := &ApiProvider{client: c}
+	sess, _ := ap.SessionHTTP()
+	up, _ := ap.UploadHTTP()
+	assert.Equal(t, 30*time.Second, sess.Timeout)
+	assert.Equal(t, transport.UploadTimeout, up.Timeout)
+}
+
+func TestUnitCachedAuthDoesNotCallSlack(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		http.Error(w, "no", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	want := &slack.AuthTestResponse{Team: "Acme", TeamID: "T1", User: "me", UserID: "U1"}
+	c := &MCPSlackClient{
+		slackClient:  slack.New("xoxp-x", slack.OptionAPIURL(srv.URL+"/")),
+		authResponse: want,
+	}
+	ap := &ApiProvider{client: c}
+	got, err := ap.CachedAuth()
+	require.NoError(t, err)
+	assert.Same(t, want, got)
+	assert.Zero(t, atomic.LoadInt32(&calls))
 }

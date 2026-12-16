@@ -237,7 +237,8 @@ func (dh *DraftsHandler) uploadFilePrivately(ctx context.Context, name string, f
 		return "", err
 	}
 	req.ContentLength = size
-	resp, err := dh.httpDo(req, nil)
+	client, _ := dh.apiProvider.UploadHTTP()
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("uploading %s: %w", name, err)
 	}
