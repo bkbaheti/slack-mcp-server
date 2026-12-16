@@ -214,7 +214,8 @@ func (ch *ConversationsHandler) UsersResource(ctx context.Context, request mcp.R
 
 // ConversationsAddMessageHandler posts a message and returns a confirmation
 func (ch *ConversationsHandler) ConversationsAddMessageHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	ch.logger.Debug("ConversationsAddMessageHandler called", zap.Any("params", request.Params))
+	// The text and blocks are private: log only where the message goes.
+	ch.logger.Debug("ConversationsAddMessageHandler called", zap.String("channel", request.GetString("channel_id", "")))
 
 	// provider readiness
 	if ready, err := ch.apiProvider.IsReady(); !ready {
@@ -314,7 +315,10 @@ func buildAddMessageOptions(params *addMessageParams, logger *zap.Logger) ([]sla
 
 // ConversationsUpdateMessageHandler edits an existing message and returns it as CSV
 func (ch *ConversationsHandler) ConversationsUpdateMessageHandler(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	ch.logger.Debug("ConversationsUpdateMessageHandler called", zap.Any("params", request.Params))
+	// The text and blocks are private: log only which message is edited.
+	ch.logger.Debug("ConversationsUpdateMessageHandler called",
+		zap.String("channel", request.GetString("channel_id", "")),
+		zap.String("ts", request.GetString("ts", "")))
 
 	// provider readiness
 	if ready, err := ch.apiProvider.IsReady(); !ready {

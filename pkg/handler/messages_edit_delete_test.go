@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 const (
@@ -92,6 +94,10 @@ func (a messagesAPI) AuthTestContext(context.Context) (*slack.AuthTestResponse, 
 
 func (a messagesAPI) UpdateMessageContext(ctx context.Context, channel, ts string, o ...slack.MsgOption) (string, string, string, error) {
 	return a.client.UpdateMessageContext(ctx, channel, ts, o...)
+}
+
+func (a messagesAPI) PostMessageContext(ctx context.Context, channel string, o ...slack.MsgOption) (string, string, error) {
+	return a.client.PostMessageContext(ctx, channel, o...)
 }
 
 func (a messagesAPI) DeleteMessageContext(ctx context.Context, channel, ts string) (string, string, error) {
@@ -387,4 +393,27 @@ func TestUnitDeleteMessagePolicyAndDefaults(t *testing.T) {
 		}
 		assert.Equal(t, 1, *e.auths)
 	})
+}
+
+func TestUnitMessageHandlersDoNotDebugLogText(t *testing.T) {
+	e := newMessagesEnv(t)
+	core, logs := observer.New(zap.DebugLevel)
+	e.ch.logger = zap.New(core)
+	args := map[string]any{"channel_id": "C123", "ts": testTs, "text": "PRIVATE-TEXT", "content_type": "text/plain"}
+	_, err := e.edit(args)
+	require.NoError(t, err)
+	delete(args, "ts")
+	_, _ = e.ch.ConversationsAddMessageHandler(context.Background(), callToolRequest(args))
+
+	require.NotZero(t, logs.Len())
+	for _, entry := range logs.All() {
+		assert.NotContains(t, fmt.Sprint(entry.Message, entry.ContextMap()), "PRIVATE-TEXT")
+	}
+	found := false
+	for _, entry := range logs.FilterMessage("ConversationsUpdateMessageHandler called").All() {
+		assert.Equal(t, "C123", entry.ContextMap()["channel"])
+		assert.Equal(t, testTs, entry.ContextMap()["ts"])
+		found = true
+	}
+	assert.True(t, found)
 }
