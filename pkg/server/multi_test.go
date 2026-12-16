@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
+	"strings"
 	"testing"
+
+	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -136,12 +140,21 @@ func callTool(t *testing.T, s *MCPServer, tool string, args map[string]any) (tex
 }
 
 func TestUnitMultiServerRoutingErrorsReachTheClient(t *testing.T) {
-	s := newMultiServer(t, "")
+	enableAllTools(t)
+	hw, pro := newFakeProvider("HouseWorks"), newFakeProvider("Procedure")
+	s := NewMultiWorkspaceMCPServer("stdio", []Workspace{{Name: "hw", Provider: hw}, {Name: "pro", Provider: pro}}, "", zap.NewNop(), nil)
 
 	text, isErr := callTool(t, s, ToolConversationsHistory, map[string]any{"channel_id": "C1", "workspace": "nope"})
 	assert.True(t, isErr)
 	assert.Contains(t, text, `unknown workspace "nope" (valid: hw, pro)`)
 
+	// While the caches load, a write cannot be placed from the channel.
+	text, isErr = callTool(t, s, ToolConversationsAddMessage, map[string]any{"channel_id": "C1", "text": "hi"})
+	assert.True(t, isErr)
+	assert.Equal(t, "workspace hw is not ready (starting); pass workspace explicitly", text)
+
+	hw.SkipCache()
+	pro.SkipCache()
 	text, isErr = callTool(t, s, ToolConversationsAddMessage, map[string]any{"channel_id": "C1", "text": "hi"})
 	assert.True(t, isErr)
 	assert.Contains(t, text, "pass workspace (one of: hw, pro)")
@@ -213,8 +226,8 @@ func TestUnitMultiServerResourcesUniquePerWorkspace(t *testing.T) {
 
 func TestUnitMultiServerAllWorkspacesFailedStillRuns(t *testing.T) {
 	enableAllTools(t)
-	// With every workspace failed the server still starts: only
-	// workspaces_list is listed, and it reports the failure.
+	// With every workspace failed the server still starts, lists its tools,
+	// and workspaces_list reports the failure.
 	s := NewMultiWorkspaceMCPServer("stdio", []Workspace{
 		{Name: "hw", Err: errors.New("invalid_auth")},
 	}, "", zap.NewNop(), nil)
@@ -222,4 +235,159 @@ func TestUnitMultiServerAllWorkspacesFailedStillRuns(t *testing.T) {
 	text, isErr := callTool(t, s, ToolWorkspacesList, map[string]any{})
 	require.False(t, isErr, text)
 	assert.Contains(t, text, "hw,,,,,false,error: invalid_auth")
+}
+
+func toolShapes(t *testing.T, s *MCPServer) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	for name, tool := range parseTools(t, s) {
+		var props []string
+		for k := range tool.InputSchema.Properties {
+			props = append(props, k)
+		}
+		sort.Strings(props)
+		out[name] = props
+		if raw, ok := tool.InputSchema.Properties["workspace"]; ok {
+			var arg struct {
+				Enum []string `json:"enum"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &arg))
+			out[name] = append(out[name], "enum="+strings.Join(arg.Enum, ","))
+		}
+	}
+	return out
+}
+
+func TestUnitToolSetDoesNotDependOnWhichWorkspacesStarted(t *testing.T) {
+	enableAllTools(t)
+	userTokens := provider.Tokens{Xoxp: "xoxp-1"}
+	browserTokens := provider.Tokens{Xoxc: "xoxc-1", Xoxd: "xoxd-1"}
+
+	// hw and pro are configured but have not started (or failed to).
+	notStarted := NewMultiWorkspaceMCPServer("stdio", []Workspace{
+		{Name: "hw", Tokens: browserTokens},
+		{Name: "pro", Tokens: userTokens, Err: errors.New("dial tcp: no such host")},
+	}, "", zap.NewNop(), nil)
+
+	// The same two, both up.
+	started := NewMultiWorkspaceMCPServer("stdio", []Workspace{
+		{Name: "hw", Tokens: browserTokens, Provider: newFakeProvider("HouseWorks")},
+		{Name: "pro", Tokens: userTokens, Provider: newFakeProvider("Procedure")},
+	}, "", zap.NewNop(), nil)
+
+	assert.Equal(t, toolShapes(t, started), toolShapes(t, notStarted))
+	assert.Contains(t, toolShapes(t, notStarted), ToolSavedList, "an xoxc workspace is configured, so saved items are listed")
+}
+
+func TestUnitToolSetFollowsConfiguredTokenTypes(t *testing.T) {
+	enableAllTools(t)
+	onlyBot := NewMultiWorkspaceMCPServer("stdio", []Workspace{
+		{Name: "bot", Tokens: provider.Tokens{Xoxb: "xoxb-1"}},
+	}, "", zap.NewNop(), nil)
+	tools := parseTools(t, onlyBot)
+	for _, name := range []string{ToolConversationsSearchMessages, ToolConversationsUnreads, ToolSavedList, ToolSavedUpdate, ToolSavedClearCompleted} {
+		assert.NotContains(t, tools, name, name)
+	}
+	assert.Contains(t, tools, ToolConversationsHistory)
+
+	oauth := NewMultiWorkspaceMCPServer("stdio", []Workspace{
+		{Name: "bot", Tokens: provider.Tokens{Xoxb: "xoxb-1"}},
+		{Name: "me", Tokens: provider.Tokens{Xoxp: "xoxp-1"}},
+	}, "", zap.NewNop(), nil)
+	tools = parseTools(t, oauth)
+	assert.Contains(t, tools, ToolConversationsSearchMessages, "one workspace can search")
+	assert.NotContains(t, tools, ToolSavedList, "no browser-token workspace")
+}
+
+func TestUnitWorkspaceComingUpLaterIsUsableWithoutRestart(t *testing.T) {
+	enableAllTools(t)
+	s := NewMultiWorkspaceMCPServer("stdio", []Workspace{
+		{Name: "hw", Tokens: provider.Tokens{Xoxc: "xoxc-1", Xoxd: "xoxd-1"}},
+		{Name: "pro", Provider: newFakeProvider("Procedure")},
+	}, "hw", zap.NewNop(), nil)
+	args := map[string]any{"channel_types": "public_channel"}
+
+	text, isErr := callTool(t, s, ToolChannelsList, args)
+	assert.True(t, isErr)
+	assert.Equal(t, "workspace hw is unavailable: still starting", text)
+
+	s.SetWorkspaceError("hw", errors.New("dial tcp: no such host"), true)
+	text, _ = callTool(t, s, ToolChannelsList, args)
+	assert.Equal(t, "workspace hw is unavailable: dial tcp: no such host (retrying in the background)", text)
+
+	// The network comes up and the retry succeeds.
+	hw := newFakeProvider("HouseWorks")
+	require.NoError(t, s.ActivateWorkspace("hw", hw))
+	text, isErr = callTool(t, s, ToolChannelsList, args)
+	assert.True(t, isErr)
+	assert.Contains(t, text, "not ready", "the call now reaches hw's own handler")
+
+	list, _ := callTool(t, s, ToolWorkspacesList, map[string]any{})
+	assert.Contains(t, list, "hw,HouseWorks,THouseWorks,me,UHouseWorks,true,starting")
+
+	hw.SkipCache()
+	list, _ = callTool(t, s, ToolWorkspacesList, map[string]any{})
+	assert.Contains(t, list, "hw,HouseWorks,THouseWorks,me,UHouseWorks,true,ready")
+	assert.True(t, s.WorkspacesReady() == false, "pro is still loading")
+}
+
+func TestUnitWarmupErrorIsReportedAndCleared(t *testing.T) {
+	enableAllTools(t)
+	s := NewMultiWorkspaceMCPServer("stdio", []Workspace{
+		{Name: "pro", Provider: newFakeProvider("Procedure")},
+	}, "pro", zap.NewNop(), nil)
+
+	s.SetWarmupError("pro", errors.New("ratelimited"))
+	list, _ := callTool(t, s, ToolWorkspacesList, map[string]any{})
+	assert.Contains(t, list, "error: cache warm-up failed: ratelimited (retrying in the background)")
+
+	text, isErr := callTool(t, s, ToolChannelsList, map[string]any{"channel_types": "public_channel"})
+	assert.True(t, isErr)
+	assert.Equal(t, "workspace pro is unavailable: cache warm-up failed: ratelimited (retrying in the background)", text)
+
+	s.SetWarmupError("pro", nil)
+	list, _ = callTool(t, s, ToolWorkspacesList, map[string]any{})
+	assert.Contains(t, list, ",starting")
+}
+
+func TestUnitDuplicateTeamIsMarkedAsError(t *testing.T) {
+	enableAllTools(t)
+	cfg := func() []Workspace {
+		return []Workspace{{Name: "hw"}, {Name: "pro"}}
+	}
+
+	t.Run("earlier workspace first: the later one is the duplicate", func(t *testing.T) {
+		s := NewMultiWorkspaceMCPServer("stdio", cfg(), "", zap.NewNop(), nil)
+		require.NoError(t, s.ActivateWorkspace("hw", newFakeProvider("Same")))
+		err := s.ActivateWorkspace("pro", newFakeProvider("Same"))
+		require.EqualError(t, err, "duplicate of hw (same team)")
+
+		list, _ := callTool(t, s, ToolWorkspacesList, map[string]any{})
+		assert.Contains(t, list, "pro,,,,,false,error: duplicate of hw (same team)")
+		assert.Contains(t, list, "hw,Same,TSame,me,USame,false,starting")
+	})
+
+	t.Run("later workspace first: it is replaced when the earlier one comes up", func(t *testing.T) {
+		s := NewMultiWorkspaceMCPServer("stdio", cfg(), "", zap.NewNop(), nil)
+		require.NoError(t, s.ActivateWorkspace("pro", newFakeProvider("Same")))
+		require.NoError(t, s.ActivateWorkspace("hw", newFakeProvider("Same")))
+
+		list, _ := callTool(t, s, ToolWorkspacesList, map[string]any{})
+		assert.Contains(t, list, "pro,,,,,false,error: duplicate of hw (same team)")
+		assert.Contains(t, list, "hw,Same,TSame,me,USame,false,starting")
+	})
+
+	t.Run("different teams are fine", func(t *testing.T) {
+		s := NewMultiWorkspaceMCPServer("stdio", cfg(), "", zap.NewNop(), nil)
+		require.NoError(t, s.ActivateWorkspace("hw", newFakeProvider("One")))
+		require.NoError(t, s.ActivateWorkspace("pro", newFakeProvider("Two")))
+	})
+}
+
+func TestUnitWorkspacesListAlwaysRegisteredInMultiMode(t *testing.T) {
+	enableAllTools(t)
+	s := NewMultiWorkspaceMCPServer("stdio", []Workspace{{Name: "hw", Provider: newFakeProvider("HouseWorks")}},
+		"", zap.NewNop(), []string{ToolChannelsList})
+	assert.Contains(t, parseTools(t, s), ToolWorkspacesList)
+	assert.NotContains(t, ValidToolNames, ToolWorkspacesList, "-e workspaces_list is not a known tool name")
 }

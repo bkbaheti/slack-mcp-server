@@ -21,6 +21,7 @@ import (
 type MCPServer struct {
 	server *server.MCPServer
 	logger *zap.Logger
+	reg    *registry
 }
 
 const (
@@ -71,7 +72,6 @@ var ValidToolNames = []string{
 	ToolSavedList,
 	ToolSavedUpdate,
 	ToolSavedClearCompleted,
-	ToolWorkspacesList,
 }
 
 func ValidateEnabledTools(tools []string) error {
@@ -141,7 +141,9 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 	reg := newRegistry(s, workspaces, defaultWorkspace, multi, logger)
 	conv, chans, ugs, saved := bindConversations, bindChannels, bindUsergroups, bindSaved
 
-	if multi && shouldAddTool(ToolWorkspacesList, enabledTools, "") {
+	// workspaces_list is always there in multi-workspace mode: it is how a
+	// client finds out which workspaces are up.
+	if multi {
 		reg.addWorkspacesList()
 	}
 
@@ -615,7 +617,43 @@ func newMCPServer(transport string, workspaces []Workspace, defaultWorkspace str
 	return &MCPServer{
 		server: s,
 		logger: logger,
+		reg:    reg,
 	}
+}
+
+// ActivateWorkspace makes a workspace that started after the server was built
+// usable. It returns an error, and marks the workspace as failed, when it
+// authenticates to the same Slack team as a workspace that comes earlier in the
+// config.
+func (s *MCPServer) ActivateWorkspace(name string, p *provider.ApiProvider) error {
+	e := s.reg.byName(name)
+	if e == nil {
+		return fmt.Errorf("unknown workspace %q", name)
+	}
+	return s.reg.activate(e, p)
+}
+
+// SetWorkspaceError records why a workspace is not running. retrying says a
+// background retry is under way; without it the error is final.
+func (s *MCPServer) SetWorkspaceError(name string, err error, retrying bool) {
+	if e := s.reg.byName(name); e != nil {
+		e.setFailed(err, retrying)
+	}
+}
+
+// SetWarmupError records the last cache warm-up failure of a workspace; nil
+// clears it.
+func (s *MCPServer) SetWarmupError(name string, err error) {
+	if e := s.reg.byName(name); e != nil {
+		e.mu.Lock()
+		e.warmErr = err
+		e.mu.Unlock()
+	}
+}
+
+// WorkspacesReady reports whether every configured workspace is ready.
+func (s *MCPServer) WorkspacesReady() bool {
+	return s.reg.router.firstNotReady() == nil
 }
 
 func (s *MCPServer) ServeSSE(addr string) *server.SSEServer {

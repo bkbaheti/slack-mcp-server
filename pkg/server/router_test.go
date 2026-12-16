@@ -12,8 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeEntry is a workspace whose channel cache holds the given channels:
-// IDs as given, names with their # or @ prefix.
+// fakeEntry is an active, ready workspace whose channel cache holds the given
+// channels: IDs as given, names with their # or @ prefix.
 func fakeEntry(name string, ids []string, names []string) *wsEntry {
 	cache := &provider.ChannelsCache{
 		Channels:    map[string]provider.Channel{},
@@ -25,18 +25,38 @@ func fakeEntry(name string, ids []string, names []string) *wsEntry {
 	for i, n := range names {
 		cache.ChannelsInv[n] = ids[i]
 	}
-	return &wsEntry{name: name, channels: func() *provider.ChannelsCache { return cache }}
+	e := newEntry(name, 0, tokenKind{})
+	e.active = true
+	e.channels = func() *provider.ChannelsCache { return cache }
+	return e
+}
+
+// startingEntry is an active workspace whose caches are still loading.
+func startingEntry(name string) *wsEntry {
+	e := fakeEntry(name, nil, nil)
+	e.ready = func() bool { return false }
+	return e
 }
 
 func failedEntry(name, reason string) *wsEntry {
-	return &wsEntry{name: name, err: errors.New(reason)}
+	e := newEntry(name, 0, tokenKind{})
+	e.err = errors.New(reason)
+	return e
+}
+
+// newTestRouter numbers the entries in config order.
+func newTestRouter(defaultName string, entries ...*wsEntry) *router {
+	for i, e := range entries {
+		e.index = i
+	}
+	return &router{entries: entries, defaultName: defaultName}
 }
 
 func TestUnitRouterResolve(t *testing.T) {
 	newRouter := func(defaultName string) *router {
 		hw := fakeEntry("hw", []string{"CHW1", "CBOTH", "DHW1"}, []string{"#hw-only", "#both", "@alice"})
 		pro := fakeEntry("pro", []string{"CPRO1", "CBOTH", "GPRO1"}, []string{"#pro-only", "#both"})
-		return &router{entries: []*wsEntry{hw, pro}, defaultName: defaultName}
+		return newTestRouter(defaultName, hw, pro)
 	}
 
 	const (
@@ -58,6 +78,10 @@ func TestUnitRouterResolve(t *testing.T) {
 		{name: "explicit workspace beats the default", defaultName: "pro", tool: readTool, args: map[string]any{"workspace": "hw"}, want: "hw"},
 		{name: "explicit workspace on a write tool", tool: writeTool, args: map[string]any{"workspace": "pro"}, want: "pro"},
 		{name: "explicit workspace resolves an ambiguous channel", tool: writeTool, args: map[string]any{"workspace": "pro", "channel_id": "CBOTH"}, want: "pro"},
+		{name: "write, explicit workspace, channel in that workspace", tool: writeTool, args: map[string]any{"workspace": "hw", "channel_id": "CHW1"}, want: "hw"},
+		{name: "write, explicit workspace, channel only in the other", tool: writeTool, args: map[string]any{"workspace": "hw", "channel_id": "CPRO1"}, wantErr: "channel CPRO1 belongs to workspace pro, not hw"},
+		{name: "write, explicit workspace, channel in neither cache", tool: writeTool, args: map[string]any{"workspace": "hw", "channel_id": "CUNKNOWN"}, want: "hw"},
+		{name: "write, explicit workspace, channel name is not checked", tool: writeTool, args: map[string]any{"workspace": "hw", "channel_id": "#pro-only"}, want: "hw"},
 		{name: "unknown workspace lists the valid names", tool: readTool, args: map[string]any{"workspace": "nope"}, wantErr: `unknown workspace "nope" (valid: hw, pro)`},
 		{name: "workspace of the wrong type", tool: readTool, args: map[string]any{"workspace": 7}, wantErr: "must be a string"},
 		{name: "empty workspace is the same as none", defaultName: "pro", tool: readTool, args: map[string]any{"workspace": ""}, want: "pro"},
@@ -109,53 +133,114 @@ func TestUnitRouterResolve(t *testing.T) {
 }
 
 func TestUnitRouterUnavailableWorkspace(t *testing.T) {
-	hw := failedEntry("hw", "invalid_auth")
-	pro := fakeEntry("pro", []string{"CPRO1"}, []string{"#pro-only"})
+	newRouter := func(defaultName string) *router {
+		return newTestRouter(defaultName, failedEntry("hw", "invalid_auth"), fakeEntry("pro", []string{"CPRO1"}, []string{"#pro-only"}))
+	}
 
 	t.Run("explicit workspace that failed", func(t *testing.T) {
-		r := &router{entries: []*wsEntry{hw, pro}}
-		_, err := r.resolve(ToolConversationsHistory, map[string]any{"workspace": "hw"})
+		_, err := newRouter("").resolve(ToolConversationsHistory, map[string]any{"workspace": "hw"})
 		require.EqualError(t, err, "workspace hw is unavailable: invalid_auth")
 	})
 
 	t.Run("default workspace that failed", func(t *testing.T) {
-		r := &router{entries: []*wsEntry{hw, pro}, defaultName: "hw"}
-		_, err := r.resolve(ToolConversationsHistory, map[string]any{})
+		_, err := newRouter("hw").resolve(ToolConversationsHistory, map[string]any{})
 		require.EqualError(t, err, "workspace hw is unavailable: invalid_auth")
 	})
 
-	t.Run("a failed workspace never matches a channel, the others still work", func(t *testing.T) {
-		r := &router{entries: []*wsEntry{hw, pro}}
-		got, err := r.resolve(ToolConversationsAddMessage, map[string]any{"channel_id": "CPRO1"})
+	t.Run("a read still infers the workspace from the ready ones", func(t *testing.T) {
+		got, err := newRouter("").resolve(ToolConversationsHistory, map[string]any{"channel_id": "CPRO1"})
+		require.NoError(t, err)
+		assert.Equal(t, "pro", got.name)
+	})
+
+	t.Run("a write is not placed by inference while a workspace failed", func(t *testing.T) {
+		_, err := newRouter("").resolve(ToolConversationsAddMessage, map[string]any{"channel_id": "CPRO1"})
+		require.EqualError(t, err, "workspace hw is not ready (error: invalid_auth); pass workspace explicitly")
+	})
+
+	t.Run("a write with an explicit workspace works", func(t *testing.T) {
+		got, err := newRouter("").resolve(ToolConversationsAddMessage, map[string]any{"workspace": "pro", "channel_id": "CPRO1"})
 		require.NoError(t, err)
 		assert.Equal(t, "pro", got.name)
 	})
 
 	t.Run("the failed workspace is listed among the valid names", func(t *testing.T) {
-		r := &router{entries: []*wsEntry{hw, pro}}
-		_, err := r.resolve(ToolConversationsHistory, map[string]any{})
+		_, err := newRouter("").resolve(ToolConversationsHistory, map[string]any{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "one of: hw, pro")
 	})
+
+	t.Run("a workspace that is retrying says so", func(t *testing.T) {
+		hw := failedEntry("hw", "dial tcp: no such host")
+		hw.retrying = true
+		_, err := newTestRouter("", hw).resolve(ToolConversationsHistory, map[string]any{"workspace": "hw"})
+		require.EqualError(t, err, "workspace hw is unavailable: dial tcp: no such host (retrying in the background)")
+	})
+
+	t.Run("a workspace that has not started yet", func(t *testing.T) {
+		hw := newEntry("hw", 0, tokenKind{})
+		_, err := newTestRouter("", hw).resolve(ToolConversationsHistory, map[string]any{"workspace": "hw"})
+		require.EqualError(t, err, "workspace hw is unavailable: still starting")
+	})
 }
 
-func TestUnitRouterCacheNotReadyIsNoMatch(t *testing.T) {
-	// A workspace whose cache is still empty must neither match nor block.
-	starting := &wsEntry{name: "hw", channels: func() *provider.ChannelsCache {
-		return &provider.ChannelsCache{Channels: map[string]provider.Channel{}, ChannelsInv: map[string]string{}}
-	}}
-	pro := fakeEntry("pro", []string{"CPRO1"}, []string{"#pro-only"})
-	r := &router{entries: []*wsEntry{starting, pro}}
+func TestUnitRouterWriteNeedsEveryWorkspaceReadyToInfer(t *testing.T) {
+	newRouter := func() *router {
+		return newTestRouter("", startingEntry("hw"), fakeEntry("pro", []string{"CPRO1", "CSHARED"}, []string{"#general"}))
+	}
 
-	got, err := r.resolve(ToolConversationsAddMessage, map[string]any{"channel_id": "CPRO1"})
+	// The name and the ID are both refused: hw is still loading, and could
+	// hold #general (or the shared channel ID) too.
+	for _, channel := range []string{"#general", "CPRO1", "CSHARED"} {
+		_, err := newRouter().resolve(ToolConversationsAddMessage, map[string]any{"channel_id": channel})
+		require.EqualError(t, err, "workspace hw is not ready (starting); pass workspace explicitly", channel)
+	}
+
+	// Reads keep inferring from the ready workspaces.
+	for _, channel := range []string{"#general", "CPRO1"} {
+		got, err := newRouter().resolve(ToolConversationsHistory, map[string]any{"channel_id": channel})
+		require.NoError(t, err, channel)
+		assert.Equal(t, "pro", got.name)
+	}
+
+	// An explicit workspace needs no inference.
+	got, err := newRouter().resolve(ToolConversationsAddMessage, map[string]any{"workspace": "pro", "channel_id": "#general"})
 	require.NoError(t, err)
 	assert.Equal(t, "pro", got.name)
 
-	nilCache := &wsEntry{name: "hw", channels: func() *provider.ChannelsCache { return nil }}
-	r = &router{entries: []*wsEntry{nilCache, pro}}
-	got, err = r.resolve(ToolConversationsAddMessage, map[string]any{"channel_id": "#pro-only"})
+	// A cache that returns nothing is no match, for a read.
+	nilCache := fakeEntry("hw", nil, nil)
+	nilCache.channels = func() *provider.ChannelsCache { return nil }
+	got, err = newTestRouter("", nilCache, fakeEntry("pro", []string{"CPRO1"}, []string{"#pro-only"})).
+		resolve(ToolConversationsHistory, map[string]any{"channel_id": "#pro-only"})
 	require.NoError(t, err)
 	assert.Equal(t, "pro", got.name)
+}
+
+func TestUnitRouterWarmupFailureShowsAsError(t *testing.T) {
+	hw := startingEntry("hw")
+	hw.warmErr = errors.New("ratelimited")
+	r := newTestRouter("hw", hw)
+
+	assert.Equal(t, "error: cache warm-up failed: ratelimited (retrying in the background)", hw.status())
+
+	_, err := r.resolve(ToolConversationsHistory, map[string]any{})
+	require.EqualError(t, err, "workspace hw is unavailable: cache warm-up failed: ratelimited (retrying in the background)")
+
+	_, err = newTestRouter("", hw, fakeEntry("pro", []string{"CPRO1"}, nil)).resolve(ToolConversationsAddMessage, map[string]any{"channel_id": "CPRO1"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "workspace hw is not ready (error: cache warm-up failed")
+
+	// A later success clears it.
+	hw.warmErr = nil
+	hw.ready = nil
+	assert.Equal(t, "ready", hw.status())
+	_, err = r.resolve(ToolConversationsHistory, map[string]any{})
+	require.NoError(t, err)
+
+	// A warm-up error with a usable (stale) cache does not make it unavailable.
+	hw.warmErr = errors.New("ratelimited")
+	assert.Equal(t, "ready", hw.status())
 }
 
 func TestUnitRouterRouteCallsTheChosenWorkspace(t *testing.T) {
@@ -171,7 +256,7 @@ func TestUnitRouterRouteCallsTheChosenWorkspace(t *testing.T) {
 	pro := fakeEntry("pro", []string{"CPRO1"}, []string{"#pro-only"})
 	hw.tools = map[string]server.ToolHandlerFunc{ToolConversationsAddMessage: handlerFor("hw"), ToolConversationsHistory: handlerFor("hw")}
 	pro.tools = map[string]server.ToolHandlerFunc{ToolConversationsAddMessage: handlerFor("pro")}
-	r := &router{entries: []*wsEntry{hw, pro}, defaultName: "pro"}
+	r := newTestRouter("pro", hw, pro)
 
 	call := func(tool string, args map[string]any) (*mcp.CallToolResult, error) {
 		var req mcp.CallToolRequest
@@ -184,7 +269,7 @@ func TestUnitRouterRouteCallsTheChosenWorkspace(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "hw", calledOn)
 
-	_, err = call(ToolConversationsAddMessage, map[string]any{"workspace": "pro", "channel_id": "CHW1"})
+	_, err = call(ToolConversationsAddMessage, map[string]any{"workspace": "pro", "text": "hi"})
 	require.NoError(t, err)
 	assert.Equal(t, "pro", calledOn, "explicit workspace wins")
 
