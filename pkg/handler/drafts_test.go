@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMarkdownToRichText(t *testing.T) {
+func TestUnitMarkdownToRichText(t *testing.T) {
 	blocks := markdownToRichText("Hi team,\n\n**1. Heading (attached)**\n- first **bold** item\n- see [docs](https://example.com)\n  - nested `code`\n\nClosing line.")
 	require.Len(t, blocks, 1)
 	elements := blocks[0]["elements"].([]map[string]any)
@@ -34,7 +34,7 @@ func TestMarkdownToRichText(t *testing.T) {
 	assert.Contains(t, string(raw), `"style":{"code":true}`)
 }
 
-func TestRichTextPreview(t *testing.T) {
+func TestUnitRichTextPreview(t *testing.T) {
 	raw := `[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Hello"},{"type":"link","text":"there","url":"https://x"}]},{"type":"rich_text_list","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"item"}]}]}]}]`
 	var blocks any
 	require.NoError(t, json.Unmarshal([]byte(raw), &blocks))
@@ -42,7 +42,7 @@ func TestRichTextPreview(t *testing.T) {
 	assert.Equal(t, "Hello…", richTextPreview(blocks, 5))
 }
 
-func TestDraftsToolConfig(t *testing.T) {
+func TestUnitDraftsToolConfig(t *testing.T) {
 	t.Setenv("SLACK_MCP_DRAFTS_TOOL", "")
 	t.Setenv("SLACK_MCP_ENABLED_TOOLS", "")
 	_, err := draftsToolConfig()

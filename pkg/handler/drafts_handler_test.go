@@ -1,0 +1,387 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/korotovsky/slack-mcp-server/pkg/approvals"
+	"github.com/korotovsky/slack-mcp-server/pkg/provider"
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+)
+
+// fakeDraftsSlack is a fake of the client APIs the drafts tools call.
+type fakeDraftsSlack struct {
+	mu          sync.Mutex
+	calls       []string
+	forms       map[string]url.Values // last form per method
+	uploadBody  string
+	uploadLen   int64
+	uploadCount int
+	srv         *httptest.Server
+}
+
+func newFakeDraftsSlack(t *testing.T) *fakeDraftsSlack {
+	t.Helper()
+	f := &fakeDraftsSlack{forms: map[string]url.Values{}}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls = append(f.calls, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/upload/") {
+			body, _ := io.ReadAll(r.Body)
+			f.uploadBody, f.uploadLen = string(body), r.ContentLength
+			f.uploadCount++
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		require.NoError(t, r.ParseForm())
+		f.forms[strings.TrimPrefix(r.URL.Path, "/")] = r.PostForm
+		switch r.URL.Path {
+		case "/files.getUploadURLExternal":
+			_, _ = w.Write([]byte(`{"ok":true,"upload_url":"` + f.srv.URL + `/upload/F1","file_id":"F1"}`))
+		case "/files.completeUploadExternal", "/files.info", "/drafts.delete":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/drafts.list":
+			_, _ = w.Write([]byte(`{"ok":true,"drafts":[]}`))
+		case "/drafts.create":
+			_, _ = w.Write([]byte(`{"ok":true,"draft":{"id":"Dr1","blocks":[]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeDraftsSlack) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func (f *fakeDraftsSlack) form(method string) url.Values {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.forms[method]
+}
+
+type draftsEnv struct {
+	t       *testing.T
+	dh      *DraftsHandler
+	ui      *fakeUI
+	slack   *fakeDraftsSlack
+	store   *approvals.Store
+	project string
+	home    string
+}
+
+func newDraftsEnv(t *testing.T) *draftsEnv {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv(envDraftsTool, "true")
+	t.Setenv("SLACK_MCP_ENABLED_TOOLS", "")
+	t.Setenv(envFilesUploadMaxBytes, "")
+	t.Setenv(envFilesUploadDenyExtension, "")
+
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+
+	fs := newFakeDraftsSlack(t)
+	p := provider.NewWithClient("stdio", uploadAPI{teamID: "T1"}, zap.NewNop())
+	p.SkipCache()
+
+	ui := &fakeUI{
+		supports: true,
+		roots:    []mcp.Root{{URI: "file://" + project}},
+		answer:   respond(mcp.ElicitationResponseActionCancel),
+	}
+	store := approvals.New(filepath.Join(t.TempDir(), "approvals.json"))
+	dh := NewDraftsHandler(p, zap.NewNop(), NewConversationsHandler(p, zap.NewNop()), store, ui)
+	dh.apiBase = fs.srv.URL + "/"
+	dh.cachedSession = &sessionCreds{Xoxc: "xoxc-test", D: "dcookie"}
+	return &draftsEnv{t: t, dh: dh, ui: ui, slack: fs, store: store, project: project, home: home}
+}
+
+func (e *draftsEnv) writeProjectFile(rel, content string) string {
+	e.t.Helper()
+	p := filepath.Join(e.project, rel)
+	writeFile(e.t, p, content)
+	return p
+}
+
+func (e *draftsEnv) create(args map[string]any) (*mcp.CallToolResult, error) {
+	if _, ok := args["channel_id"]; !ok {
+		args["channel_id"] = "C123"
+	}
+	if _, ok := args["text"]; !ok {
+		args["text"] = "hello"
+	}
+	return e.dh.DraftsCreateHandler(context.Background(), callToolRequest(args))
+}
+
+func (e *draftsEnv) destination() map[string]any {
+	e.t.Helper()
+	var dests []map[string]any
+	require.NoError(e.t, json.Unmarshal([]byte(e.slack.form("drafts.create").Get("destinations")), &dests))
+	require.Len(e.t, dests, 1)
+	return dests[0]
+}
+
+func TestUnitDraftsCreateReplyBroadcast(t *testing.T) {
+	e := newDraftsEnv(t)
+
+	_, err := e.create(map[string]any{"thread_ts": "1700000000.000100", "reply_broadcast": true})
+	require.NoError(t, err)
+	dest := e.destination()
+	assert.Equal(t, "1700000000.000100", dest["thread_ts"])
+	assert.Equal(t, true, dest["broadcast"])
+
+	_, err = e.create(map[string]any{"thread_ts": "1700000000.000100", "reply_broadcast": "false"})
+	require.NoError(t, err)
+	assert.Equal(t, false, e.destination()["broadcast"])
+
+	// The old name of the argument no longer means anything.
+	_, err = e.create(map[string]any{"thread_ts": "1700000000.000100", "broadcast": true})
+	require.NoError(t, err)
+	assert.Equal(t, false, e.destination()["broadcast"])
+}
+
+func TestUnitDraftsCreateReplyBroadcastNeedsThread(t *testing.T) {
+	e := newDraftsEnv(t)
+	_, err := e.create(map[string]any{"reply_broadcast": true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "set thread_ts")
+
+	_, err = e.create(map[string]any{"thread_ts": "1700000000.000100", "reply_broadcast": "yes"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must be a boolean")
+	assert.Equal(t, 0, e.slack.callCount())
+}
+
+func TestUnitDraftsCreateThreadTimestampValidation(t *testing.T) {
+	e := newDraftsEnv(t)
+	for name, ts := range map[string]any{
+		"no dot":      "1234567890",
+		"short micro": "1700000000.1",
+		"words":       "yesterday",
+		"number":      1700000000.000100,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := e.create(map[string]any{"thread_ts": ts})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "thread_ts")
+		})
+	}
+	assert.Equal(t, 0, e.slack.callCount())
+
+	_, err := e.create(map[string]any{"thread_ts": "1700000000.000100"})
+	require.NoError(t, err)
+}
+
+func TestUnitDraftsCreateTextOnlyNeedsNoApproval(t *testing.T) {
+	e := newDraftsEnv(t)
+	res, err := e.create(map[string]any{"text": "hi"})
+	require.NoError(t, err)
+	assert.Empty(t, e.ui.asked)
+	assert.Equal(t, "Dr1", resultJSON(t, res)["draft_id"])
+	assert.Equal(t, []string{"/drafts.list", "/drafts.create"}, e.slack.calls)
+}
+
+func TestUnitDraftsCreateRefusesProtectedFilesWithoutDialogOrUpload(t *testing.T) {
+	e := newDraftsEnv(t)
+	env := e.writeProjectFile(".env", "SECRET=1")
+	ok := e.writeProjectFile("ok.txt", "fine")
+	key := filepath.Join(e.home, ".ssh", "notes.txt")
+	writeFile(t, key, "x")
+	gitFile := e.writeProjectFile(".git/config", "x")
+
+	for name, paths := range map[string]string{
+		"env file":         env,
+		"protected folder": key,
+		"git folder":       gitFile,
+		"one bad of two":   ok + "," + env,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := e.create(map[string]any{"file_paths": paths})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "never uploaded")
+		})
+	}
+	assert.Empty(t, e.ui.asked, "no dialog for a refused file")
+	assert.Equal(t, 0, e.slack.callCount(), "nothing reaches Slack, not even the draft list")
+
+	_, err := e.create(map[string]any{"file_paths": "relative/path.txt"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "absolute")
+}
+
+func TestUnitDraftsCreateAsksPathApprovalAndUploadsExactBytes(t *testing.T) {
+	e := newDraftsEnv(t)
+	p := e.writeProjectFile("report.txt", "file bytes")
+	e.ui.answer = accept(map[string]any{"decision": "allow_once"})
+
+	res, err := e.create(map[string]any{"file_paths": p})
+	require.NoError(t, err)
+
+	require.Len(t, e.ui.asked, 1)
+	first := strings.SplitN(e.ui.asked[0].Params.Message, "\n", 2)[0]
+	assert.Equal(t, "Attach 1 file to a draft in C123 in Acme?", first)
+	assert.Contains(t, e.ui.asked[0].Params.Message, p)
+	assert.NotContains(t, e.ui.asked[0].Params.Message, "hello", "the draft text is not in the dialog")
+	assert.Equal(t, []string{"allow_once", "allow_always", "deny"}, enumOf(t, schemaProps(t, e.ui.asked[0]), "decision"))
+
+	assert.Equal(t, "file bytes", e.slack.uploadBody)
+	assert.EqualValues(t, len("file bytes"), e.slack.uploadLen)
+	assert.Equal(t, "10", e.slack.form("files.getUploadURLExternal").Get("length"))
+	assert.Equal(t, "report.txt", e.slack.form("files.getUploadURLExternal").Get("filename"))
+	assert.Empty(t, e.slack.form("files.completeUploadExternal").Get("channel_id"), "private: no channel")
+	assert.Equal(t, `["F1"]`, e.slack.form("drafts.create").Get("file_ids"))
+	assert.Equal(t, "F1", resultJSON(t, res)["file_ids"].([]any)[0])
+
+	ok, err := e.store.PathApproved(e.project, p)
+	require.NoError(t, err)
+	assert.False(t, ok, "allow_once remembers nothing")
+}
+
+func TestUnitDraftsCreateSummaryCountsFiles(t *testing.T) {
+	e := newDraftsEnv(t)
+	a := e.writeProjectFile("a.txt", "a")
+	b := e.writeProjectFile("sub/b.txt", "b")
+	e.ui.answer = accept(map[string]any{"decision": "allow_once"})
+
+	_, err := e.create(map[string]any{"file_paths": a + ", " + b})
+	require.NoError(t, err)
+	require.Len(t, e.ui.asked, 1)
+	assert.Equal(t, "Attach 2 files to a draft in C123 in Acme?", strings.SplitN(e.ui.asked[0].Params.Message, "\n", 2)[0])
+	assert.Equal(t, 2, e.slack.uploadCount)
+}
+
+func TestUnitDraftsCreateApprovalAnswers(t *testing.T) {
+	tests := []struct {
+		name    string
+		answer  func(mcp.ElicitationRequest) (*mcp.ElicitationResult, error)
+		wantErr string
+	}{
+		{"deny", accept(map[string]any{"decision": "deny"}), errDraftsAttachDenied},
+		{"decline", respond(mcp.ElicitationResponseActionDecline), errDraftsAttachDenied},
+		{"cancel", respond(mcp.ElicitationResponseActionCancel), errNoApproval},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newDraftsEnv(t)
+			p := e.writeProjectFile("a.txt", "data")
+			e.ui.answer = tt.answer
+
+			_, err := e.create(map[string]any{"file_paths": p})
+			require.Error(t, err)
+			assert.Equal(t, tt.wantErr, err.Error())
+			assert.Equal(t, 0, e.slack.uploadCount, "nothing is uploaded")
+			assert.NotContains(t, e.slack.calls, "/drafts.create")
+		})
+	}
+
+	t.Run("client cannot be asked", func(t *testing.T) {
+		e := newDraftsEnv(t)
+		e.ui.supports = false
+		p := e.writeProjectFile("a.txt", "data")
+		_, err := e.create(map[string]any{"file_paths": p})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "No approval was given")
+		assert.Equal(t, 0, e.slack.uploadCount)
+	})
+}
+
+func TestUnitDraftsCreateAllowAlwaysSavesPathAndSecondCallDoesNotAsk(t *testing.T) {
+	e := newDraftsEnv(t)
+	p := e.writeProjectFile("sub/a.txt", "data")
+	other := e.writeProjectFile("sub/b.txt", "more")
+	e.ui.answer = accept(map[string]any{"decision": "allow_always", "path_scope": "folder"})
+
+	_, err := e.create(map[string]any{"file_paths": p})
+	require.NoError(t, err)
+	require.Len(t, e.ui.asked, 1)
+
+	// The approval is a path approval only: no channel is remembered.
+	okCh, err := e.store.ChannelApproved(e.project, "T1", "C123")
+	require.NoError(t, err)
+	assert.False(t, okCh)
+
+	e.ui.answer = respond(mcp.ElicitationResponseActionCancel)
+	_, err = e.create(map[string]any{"file_paths": p + "," + other})
+	require.NoError(t, err)
+	assert.Len(t, e.ui.asked, 1, "both files are covered by the saved folder")
+}
+
+func TestUnitDraftsCreateAsksOnlyForFilesNotYetApproved(t *testing.T) {
+	e := newDraftsEnv(t)
+	a := e.writeProjectFile("a.txt", "a")
+	b := e.writeProjectFile("b.txt", "b")
+	require.NoError(t, e.store.Save(e.project, "", "", &approvals.PathGrant{Path: a, Scope: approvals.ScopeFile}))
+	e.ui.answer = accept(map[string]any{"decision": "allow_once"})
+
+	_, err := e.create(map[string]any{"file_paths": a + "," + b})
+	require.NoError(t, err)
+	require.Len(t, e.ui.asked, 1)
+	msg := e.ui.asked[0].Params.Message
+	assert.Contains(t, msg, "File 1: "+a+", 1 bytes  [already approved]")
+	assert.Contains(t, msg, "File 2: "+b+", 1 bytes  [needs approval]")
+}
+
+func TestUnitDraftsCreateNoProjectCannotSaveApprovals(t *testing.T) {
+	e := newDraftsEnv(t)
+	e.ui.roots = nil
+	p := e.writeProjectFile("a.txt", "data")
+	e.ui.answer = accept(map[string]any{"decision": "allow_once"})
+
+	_, err := e.create(map[string]any{"file_paths": p})
+	require.NoError(t, err)
+	require.Len(t, e.ui.asked, 1)
+	assert.Equal(t, []string{"allow_once", "deny"}, enumOf(t, schemaProps(t, e.ui.asked[0]), "decision"))
+}
+
+func TestUnitDraftsCreateFileMustBeRegularAndNotEmpty(t *testing.T) {
+	e := newDraftsEnv(t)
+	empty := e.writeProjectFile("empty.txt", "")
+	_, err := e.create(map[string]any{"file_paths": empty})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty")
+
+	_, err = e.create(map[string]any{"file_paths": e.project})
+	require.Error(t, err)
+	assert.Equal(t, 0, e.slack.callCount())
+	_ = os.Remove(empty)
+}
+
+func TestUnitDraftsDisabledByDefault(t *testing.T) {
+	e := newDraftsEnv(t)
+	t.Setenv(envDraftsTool, "")
+	_, err := e.create(map[string]any{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "disabled")
+}
+
+func TestUnitDraftsChannelListPolicy(t *testing.T) {
+	e := newDraftsEnv(t)
+	t.Setenv(envDraftsTool, "!C123")
+	_, err := e.create(map[string]any{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not allowed for channel")
+
+	t.Setenv(envDraftsTool, "yes")
+	_, err = e.create(map[string]any{})
+	require.NoError(t, err)
+}
