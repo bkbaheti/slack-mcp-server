@@ -19,6 +19,14 @@ LAUNCH_AGENTS_DIR="${LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
 LOG_DIR="${LOG_DIR:-$HOME/Library/Logs/slack-mcp}"
 PORT="${SLACK_MCP_PORT:-13080}"
 LAUNCHCTL="${LAUNCHCTL:-launchctl}"
+
+# Resolve to absolute paths before the script changes directory.
+for _v in PREFIX CONFIG_FILE LAUNCH_AGENTS_DIR LOG_DIR; do
+  case "${!_v}" in
+    /*) ;;
+    *) printf -v "$_v" '%s' "$PWD/${!_v}" ;;
+  esac
+done
 BINARY_NAME="slack-mcp-server"
 BIN="$PREFIX/$BINARY_NAME"
 PLIST="$LAUNCH_AGENTS_DIR/$LABEL.plist"
@@ -77,7 +85,9 @@ if [ "$UNINSTALL" = 1 ]; then
   if [ -e "$PLIST" ]; then
     run rm -f "$PLIST"
   fi
-  echo "Uninstalled $LABEL. The binary ($BIN) and $CONFIG_FILE were left in place."
+  verb="Uninstalled"
+  [ "$DRY_RUN" = 1 ] && verb="Would uninstall"
+  echo "$verb $LABEL. The binary ($BIN) and $CONFIG_FILE were left in place."
   exit 0
 fi
 
@@ -122,11 +132,13 @@ fi
 
 # --- API key ----------------------------------------------------------------
 API_KEY=""
+KEY_NEW=0
 if [ -f "$PLIST" ]; then
   API_KEY="$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:SLACK_MCP_API_KEY' "$PLIST" 2>/dev/null || true)"
 fi
 if [ -z "$API_KEY" ]; then
   API_KEY="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')"
+  KEY_NEW=1
 fi
 
 # --- build ------------------------------------------------------------------
@@ -206,6 +218,9 @@ CHANGED=1
 if [ "$DRY_RUN" = 1 ]; then
   echo "[dry-run] would write $PLIST (mode 0600) with this content (API key hidden):"
   render_plist "<hidden>"
+  if [ "$KEY_NEW" = 0 ] && [ -f "$PLIST" ] && [ "$(render_plist "$API_KEY")" = "$(cat "$PLIST")" ]; then
+    CHANGED=0
+  fi
   echo "[dry-run] would create $LOG_DIR (mode 0700) and $LOG_FILE (mode 0600)"
 else
   (umask 077; mkdir -p "$LOG_DIR" "$LAUNCH_AGENTS_DIR")
@@ -224,24 +239,57 @@ else
   chmod 600 "$PLIST"
 fi
 
+# bootout can return before launchd has dropped the job, and an immediate
+# bootstrap then fails with "Input/output error". Wait, then retry once.
+bootstrap_with_retry() {
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "[dry-run] $LAUNCHCTL bootstrap $DOMAIN $PLIST"
+    return 0
+  fi
+  if "$LAUNCHCTL" bootstrap "$DOMAIN" "$PLIST"; then
+    return 0
+  fi
+  sleep "${BOOTSTRAP_RETRY_DELAY:-2}"
+  if "$LAUNCHCTL" bootstrap "$DOMAIN" "$PLIST"; then
+    return 0
+  fi
+  die "launchctl bootstrap failed twice. The new plist is written; load it manually with: launchctl bootstrap $DOMAIN $PLIST"
+}
+
+reload() {
+  run "$LAUNCHCTL" bootout "$DOMAIN/$LABEL"
+  if [ "$DRY_RUN" != 1 ]; then
+    local i
+    for ((i = 0; i < ${BOOTOUT_POLLS:-100}; i++)); do
+      is_loaded || break
+      sleep 0.1
+    done
+    if is_loaded; then
+      die "service $LABEL is still loaded after bootout; run: launchctl bootout $DOMAIN/$LABEL, then rerun"
+    fi
+  fi
+  bootstrap_with_retry
+}
+
 # --- (re)start --------------------------------------------------------------
 if is_loaded; then
   if [ "$CHANGED" = 1 ]; then
     # kickstart alone does not reload the plist environment.
-    run "$LAUNCHCTL" bootout "$DOMAIN/$LABEL"
-    run "$LAUNCHCTL" bootstrap "$DOMAIN" "$PLIST"
+    reload
   else
     run "$LAUNCHCTL" kickstart -k "$DOMAIN/$LABEL"
   fi
 else
-  run "$LAUNCHCTL" bootstrap "$DOMAIN" "$PLIST"
+  bootstrap_with_retry
 fi
 
 # --- how to connect ---------------------------------------------------------
 echo
 echo "Installed $LABEL (binary: $BIN, logs: $LOG_FILE)."
 echo "Claude Code config entry (mcpServers):"
-if [ "$SHOW_KEY" = 1 ]; then
+if [ "$SHOW_KEY" = 1 ] && [ "$DRY_RUN" = 1 ] && [ "$KEY_NEW" = 1 ]; then
+  shown="<would be generated on install>"
+elif [ "$SHOW_KEY" = 1 ]; then
   shown="$API_KEY"
 else
   shown="<API key>"
