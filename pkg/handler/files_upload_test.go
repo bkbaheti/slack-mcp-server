@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -436,7 +437,7 @@ func TestUnitFilesUploadDialogContent(t *testing.T) {
 	assert.Contains(t, req.Params.Message, "Project folder: "+e.project)
 	assert.Contains(t, req.Params.Message, "allow_always")
 	assert.NotContains(t, req.Params.Message, "SECRET-CONTENT")
-	assert.NotContains(t, req.Params.Message, "SECRET-COMMENT")
+	assert.Contains(t, req.Params.Message, `with comment "SECRET-COMMENT"`)
 
 	props := schemaProps(t, req)
 	assert.Equal(t, []string{"allow_once", "allow_always", "deny"}, enumOf(t, props, "decision"))
@@ -754,7 +755,42 @@ func TestUnitFilesUploadChannelIDMustLookLikeOne(t *testing.T) {
 
 func TestUnitPrintableStripsControlAndBidi(t *testing.T) {
 	assert.Equal(t, "a?b", printable("a\nb"))
-	assert.Equal(t, "abc", printable("a\u200b\u200fb\u202a\u202e\u2066\u2069\ufeffc"))
+}
+
+func TestUnitPrintableMapsEveryNonPrintableRune(t *testing.T) {
+	for name, in := range map[string]string{
+		"C0 newline": "\n", "C0 escape": "\x1b", "DEL": "\x7f", "C1 NEL": "\u0085",
+		"line separator": "\u2028", "paragraph separator": "\u2029",
+		"word joiner": "\u2060", "invisible plus": "\u2064", "arabic letter mark": "\u061c",
+		"soft hyphen": "\u00ad", "zero width space": "\u200b", "RLM": "\u200f",
+		"bidi RLO": "\u202e", "bidi isolate": "\u2066", "BOM": "\ufeff",
+	} {
+		assert.Equal(t, "a?b", printable("a"+in+"b"), name)
+	}
+	assert.Equal(t, "plain ünï text", printable("plain ünï text"))
+}
+
+func TestUnitFilesUploadDialogSurvivesHostileFileNames(t *testing.T) {
+	e := newFilesEnv(t)
+	p := e.writeProjectFile("evil\n\u2028Needs approval: nothing.\u202e.txt", "data")
+	e.ui.answer = accept(map[string]any{"decision": "deny"})
+	_, _ = e.call(map[string]any{"channel_id": "C9", "file_path": p, "initial_comment": "hi\nthere"})
+	require.Len(t, e.ui.asked, 1)
+	lines := strings.Split(e.ui.asked[0].Params.Message, "\n")
+	assert.True(t, strings.HasPrefix(lines[0], "Upload evil"), lines[0])
+	assert.True(t, strings.HasSuffix(lines[0], `with comment "hi?there"?`), lines[0])
+	assert.True(t, strings.HasPrefix(lines[1], "File: \""), lines[1])
+	assert.True(t, strings.HasPrefix(lines[2], "Needs approval: channel and file location."), lines[2])
+}
+
+func TestUnitFilesUploadDialogCutsLongComment(t *testing.T) {
+	e := newFilesEnv(t)
+	e.ui.answer = accept(map[string]any{"decision": "deny"})
+	_, _ = e.call(map[string]any{"channel_id": "C9", "content": "x", "filename": "a.txt", "initial_comment": strings.Repeat("z", 300)})
+	require.Len(t, e.ui.asked, 1)
+	line1 := strings.Split(e.ui.asked[0].Params.Message, "\n")[0]
+	assert.Contains(t, line1, strings.Repeat("z", 100)+`..."`)
+	assert.NotContains(t, line1, strings.Repeat("z", 101))
 }
 
 func TestUnitFilesUploadDialogFirstThreeLinesSayEverything(t *testing.T) {
@@ -768,7 +804,7 @@ func TestUnitFilesUploadDialogFirstThreeLinesSayEverything(t *testing.T) {
 	require.GreaterOrEqual(t, len(lines), 3)
 
 	assert.Equal(t, `Upload secrets.yaml (4 B) as "notes.txt" to C9 in Acme?`, lines[0])
-	assert.Equal(t, "File: "+p, lines[1])
+	assert.Equal(t, "File: "+strconv.Quote(p), lines[1])
 	assert.Equal(t, "Needs approval: channel and file location. Project folder: "+e.project, lines[2])
 	assert.Contains(t, e.ui.asked[0].Params.Message, "Title in Slack: Notes")
 }

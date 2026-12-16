@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/korotovsky/slack-mcp-server/pkg/approvals"
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
@@ -463,17 +464,26 @@ func grantsFor(scope, project string, resolved []string) []*approvals.PathGrant 
 	return grants
 }
 
-// printable keeps text that came from the model from reshaping the dialog.
+// printable keeps text that came from the model or from a file name from
+// reshaping the dialog. Every rune that is not printable (controls, line and
+// paragraph separators, zero-width, bidi and invisible format characters)
+// becomes '?', so nothing can hide or break a line.
 func printable(s string) string {
 	return strings.Map(func(r rune) rune {
-		switch {
-		case r < 0x20 || r == 0x7f:
+		if !unicode.IsPrint(r) {
 			return '?'
-		case r >= 0x200B && r <= 0x200F, r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069, r == 0xFEFF:
-			return -1 // zero-width and bidi controls can disguise text
 		}
 		return r
 	}, s)
+}
+
+// previewRunes cuts s to at most n runes, adding "..." when it was cut.
+func previewRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "..."
 }
 
 // askHuman sends the form to the client and waits for the answer for at most
@@ -534,10 +544,13 @@ func (fh *FilesHandler) buildElicitation(up *uploadRequest, project, teamName st
 	if teamName != "" {
 		line1 += " in " + printable(teamName)
 	}
+	if up.initialComment != "" {
+		line1 += fmt.Sprintf(" with comment %q", previewRunes(printable(up.initialComment), 100))
+	}
 	b.WriteString(line1 + "?\n")
 
 	if up.file != nil {
-		fmt.Fprintf(&b, "File: %s\n", printable(up.resolvedPath))
+		fmt.Fprintf(&b, "File: %q\n", printable(up.resolvedPath))
 	} else {
 		b.WriteString("File: none, text content typed by the assistant\n")
 	}

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -347,8 +348,8 @@ func TestUnitDraftsCreateAsksOnlyForFilesNotYetApproved(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, e.ui.asked, 1)
 	msg := e.ui.asked[0].Params.Message
-	assert.Contains(t, msg, "File 1: "+a+", 1 bytes  [already approved]")
-	assert.Contains(t, msg, "File 2: "+b+", 1 bytes  [needs approval]")
+	assert.Contains(t, msg, "File 1: "+strconv.Quote(a)+", 1 bytes  [already approved]")
+	assert.Contains(t, msg, "File 2: "+strconv.Quote(b)+", 1 bytes  [needs approval]")
 }
 
 func TestUnitDraftsCreateNoProjectCannotSaveApprovals(t *testing.T) {

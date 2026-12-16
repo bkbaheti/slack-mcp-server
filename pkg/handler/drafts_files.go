@@ -140,7 +140,7 @@ func buildDraftFilesElicitation(files []*localFile, needs []bool, needPaths []st
 	}
 	fmt.Fprintf(&b, "Draft in: %s\n", channelLabel)
 	for i, f := range files {
-		fmt.Fprintf(&b, "File %d: %s, %d bytes%s\n", i+1, printable(f.resolved), f.size, needsTag(needs[i]))
+		fmt.Fprintf(&b, "File %d: %q, %d bytes%s\n", i+1, printable(f.resolved), f.size, needsTag(needs[i]))
 	}
 
 	return decisionForm(&b, "attach", "the file location chosen in path_scope", canPersist, scopes, func(scope string) string {
