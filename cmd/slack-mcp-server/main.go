@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
 	"github.com/korotovsky/slack-mcp-server/pkg/server"
+	"github.com/korotovsky/slack-mcp-server/pkg/server/auth"
 	"github.com/mattn/go-isatty"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -126,7 +128,8 @@ func main() {
 			)
 		}
 
-		if err := sseServer.Start(host + ":" + port); err != nil {
+		// Serve through our own http.Server so every request passes the API key check.
+		if err := serveHTTP(host+":"+port, auth.RequireAPIKey(sseServer, logger)); err != nil {
 			logger.Fatal("Server error",
 				zap.String("context", "console"),
 				zap.Error(err),
@@ -156,7 +159,10 @@ func main() {
 			)
 		}
 
-		if err := httpServer.Start(host + ":" + port); err != nil {
+		// Serve through our own http.Server so every request passes the API key check.
+		mux := http.NewServeMux()
+		mux.Handle("/mcp", httpServer)
+		if err := serveHTTP(host+":"+port, auth.RequireAPIKey(mux, logger)); err != nil {
 			logger.Fatal("Server error",
 				zap.String("context", "console"),
 				zap.Error(err),
@@ -383,4 +389,9 @@ func getConsoleLevelEncoder(useColors bool) zapcore.LevelEncoder {
 		return zapcore.CapitalColorLevelEncoder
 	}
 	return zapcore.CapitalLevelEncoder
+}
+
+// serveHTTP listens on addr and serves handler until the server fails.
+func serveHTTP(addr string, handler http.Handler) error {
+	return (&http.Server{Addr: addr, Handler: handler}).ListenAndServe()
 }

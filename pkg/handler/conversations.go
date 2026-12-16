@@ -592,9 +592,13 @@ func (ch *ConversationsHandler) ConversationsRepliesHandler(ctx context.Context,
 		ch.logger.Error("Failed to parse replies params", zap.Error(err))
 		return nil, err
 	}
-	threadTs := request.GetString("thread_ts", "")
+	threadTs, err := parseTimestampArg(request, "thread_ts")
+	if err != nil {
+		ch.logger.Error("Invalid thread_ts for replies", zap.Error(err))
+		return nil, err
+	}
 	if threadTs == "" {
-		ch.logger.Error("thread_ts not provided for replies", zap.String("thread_ts", threadTs))
+		ch.logger.Error("thread_ts not provided for replies")
 		return nil, errors.New("thread_ts must be a string")
 	}
 
@@ -1797,10 +1801,10 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 		return nil, fmt.Errorf("conversations_add_message tool is not allowed for channel %q, applied policy: %s", channel, toolConfig)
 	}
 
-	threadTs := request.GetString("thread_ts", "")
-	if threadTs != "" && !strings.Contains(threadTs, ".") {
-		ch.logger.Error("Invalid thread_ts format", zap.String("thread_ts", threadTs))
-		return nil, errors.New("thread_ts must be a valid timestamp in format 1234567890.123456")
+	threadTs, err := parseTimestampArg(request, "thread_ts")
+	if err != nil {
+		ch.logger.Error("Invalid thread_ts", zap.Error(err))
+		return nil, err
 	}
 
 	replyBroadcast, err := parseReplyBroadcastArg(request, threadTs)
@@ -1899,7 +1903,10 @@ func (ch *ConversationsHandler) parseParamsToolReaction(ctx context.Context, req
 		return nil, fmt.Errorf("reactions tools are not allowed for channel %q, applied policy: %s", channel, toolConfig)
 	}
 
-	timestamp := request.GetString("timestamp", "")
+	timestamp, err := parseTimestampArg(request, "timestamp")
+	if err != nil {
+		return nil, err
+	}
 	if timestamp == "" {
 		return nil, errors.New("timestamp is required")
 	}
