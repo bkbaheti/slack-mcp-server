@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -175,16 +177,16 @@ func TestUnitUploadGuardOpenCheckedRejectsEmptyAndNonRegular(t *testing.T) {
 
 	empty := filepath.Join(home, "w", "empty.txt")
 	writeFile(t, empty, "")
-	_, _, err := g.openChecked(empty)
+	_, _, _, err := g.openChecked(empty)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "empty")
 
-	_, _, err = g.openChecked(filepath.Join(home, "w"))
+	_, _, _, err = g.openChecked(filepath.Join(home, "w"))
 	require.Error(t, err)
 
 	ok := filepath.Join(home, "w", "ok.txt")
 	writeFile(t, ok, "hello")
-	f, size, err := g.openChecked(ok)
+	f, size, _, err := g.openChecked(ok)
 	require.NoError(t, err)
 	defer f.Close()
 	assert.Equal(t, int64(5), size)
@@ -202,7 +204,7 @@ func TestUnitUploadGuardOpenCheckedRechecksSizeOnDescriptor(t *testing.T) {
 	require.NoError(t, err)
 	writeFile(t, p, "abcdefgh") // grows after the path check
 
-	_, _, err = g.openChecked(resolved)
+	_, _, _, err = g.openChecked(resolved)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "over the limit")
 }
@@ -216,7 +218,112 @@ func TestUnitUploadGuardOpenCheckedRefusesSymlinkSwap(t *testing.T) {
 
 	// O_NOFOLLOW makes the open of a symlink fail on unix.
 	if openUploadExtraFlags != 0 {
-		_, _, err := g.openChecked(link)
+		_, _, _, err := g.openChecked(link)
 		assert.Error(t, err)
 	}
+}
+
+func withCaseInsensitiveFS(t *testing.T) {
+	t.Helper()
+	old := caseInsensitiveFS
+	caseInsensitiveFS = true
+	t.Cleanup(func() { caseInsensitiveFS = old })
+}
+
+func TestUnitUploadGuardRecasedPathsAreStillProtected(t *testing.T) {
+	withCaseInsensitiveFS(t)
+	home, g := guardHome(t)
+	upperHome := filepath.Join(filepath.Dir(home), strings.ToUpper(filepath.Base(home)))
+
+	for _, p := range []string{
+		filepath.Join(home, ".SSH", "id_ed25519_work"),
+		filepath.Join(home, ".Ssh", "config"),
+		filepath.Join(home, "proj", ".GIT", "config"),
+		filepath.Join(home, ".AWS", "credentials.txt"),
+		filepath.Join(home, "Library", "KEYCHAINS", "login.keychain-db"),
+		filepath.Join(home, ".CLAUDE.JSON"),
+		filepath.Join(upperHome, ".ssh", "config"),
+		"/Private/etc/hosts",
+		"/ETC/hosts",
+		"/Dev/fd/3",
+	} {
+		assert.Error(t, g.checkLocation(p), p)
+	}
+	assert.NoError(t, g.checkLocation(filepath.Join(home, "proj", ".github", "x")))
+	assert.NoError(t, g.checkLocation(filepath.Join(home, "ssh", "x")))
+}
+
+func TestUnitUploadGuardCaseSensitiveFSKeepsCaseRules(t *testing.T) {
+	old := caseInsensitiveFS
+	caseInsensitiveFS = false
+	t.Cleanup(func() { caseInsensitiveFS = old })
+	home, g := guardHome(t)
+	assert.Error(t, g.checkLocation(filepath.Join(home, ".ssh", "x")))
+	assert.NoError(t, g.checkLocation(filepath.Join(home, ".SSH", "x")), "a different folder on a case-sensitive file system")
+}
+
+func TestUnitUploadGuardRecasedRealFileOnDarwin(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("needs a case-insensitive file system")
+	}
+	home, g := guardHome(t)
+	p := filepath.Join(home, ".ssh", "id_work")
+	writeFile(t, p, "key")
+	_, err := g.resolveFile(filepath.Join(home, ".SSH", "id_work"))
+	require.Error(t, err)
+}
+
+func TestUnitUploadGuardDevAndProcAreProtected(t *testing.T) {
+	_, g := guardHome(t)
+	for _, p := range []string{"/dev/fd/3", "/dev/null", "/proc/self/environ"} {
+		assert.Error(t, g.checkLocation(p), p)
+	}
+}
+
+func TestUnitUploadGuardOpenCheckedReturnsAndChecksDescriptorPath(t *testing.T) {
+	home, g := guardHome(t)
+
+	// A parent folder that turns out to be a symlink into ~/.ssh: the last
+	// component is not a symlink, so O_NOFOLLOW does not help, but the
+	// descriptor's real path is protected.
+	secret := filepath.Join(home, ".ssh", "config")
+	writeFile(t, secret, "Host *")
+	swapped := filepath.Join(t.TempDir(), "dir")
+	require.NoError(t, os.Symlink(filepath.Join(home, ".ssh"), swapped))
+	_, _, _, err := g.openChecked(filepath.Join(swapped, "config"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "protected location")
+
+	// A normal file comes back with its real path.
+	ok := filepath.Join(home, "w", "ok.txt")
+	writeFile(t, ok, "hello")
+	f, _, real, err := g.openChecked(ok)
+	require.NoError(t, err)
+	defer f.Close()
+	want, err := filepath.EvalSymlinks(ok)
+	require.NoError(t, err)
+	assert.Equal(t, want, real)
+}
+
+func TestUnitUploadGuardFailsClosedWithoutDescriptorPath(t *testing.T) {
+	home, g := guardHome(t)
+	old := descriptorPathFn
+	descriptorPathFn = func(*os.File, string) (string, error) { return "", errors.New("no kernel answer") }
+	t.Cleanup(func() { descriptorPathFn = old })
+
+	ok := filepath.Join(home, "w", "ok.txt")
+	writeFile(t, ok, "hello")
+	_, _, _, err := g.openChecked(ok)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "refusing to upload")
+}
+
+func TestUnitUploadGuardHardLinkRefused(t *testing.T) {
+	home, g := guardHome(t)
+	a := filepath.Join(home, "w", "a.txt")
+	writeFile(t, a, "x")
+	require.NoError(t, os.Link(a, filepath.Join(home, "w", "b.txt")))
+	_, _, _, err := g.openChecked(a)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "hard link")
 }

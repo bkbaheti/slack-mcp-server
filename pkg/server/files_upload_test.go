@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,9 +16,11 @@ import (
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/slack-go/slack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func toolNames(t *testing.T, s *MCPServer) []string {
@@ -328,4 +331,72 @@ func TestUnitFilesUploadAsksOverStdio(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestUnitRedactedLogParams(t *testing.T) {
+	args := map[string]any{"channel_id": "C1", "content": "TOP-SECRET-TEXT", "initial_comment": "PRIVATE-COMMENT", "filename": "a.txt"}
+	var p mcp.CallToolParams
+	p.Name = ToolFilesUpload
+	p.Arguments = args
+
+	got := redactedLogParams(p)
+	raw, err := json.Marshal(got)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "TOP-SECRET-TEXT")
+	assert.NotContains(t, string(raw), "PRIVATE-COMMENT")
+	assert.Contains(t, string(raw), "C1")
+	assert.Contains(t, string(raw), "a.txt")
+	assert.Equal(t, "TOP-SECRET-TEXT", args["content"], "the real arguments are not changed")
+
+	// An unexpected shape is dropped, not logged.
+	p.Arguments = "TOP-SECRET-TEXT"
+	raw, _ = json.Marshal(redactedLogParams(p))
+	assert.NotContains(t, string(raw), "TOP-SECRET-TEXT")
+
+	// Other tools are logged as before.
+	var other mcp.CallToolParams
+	other.Name = ToolConversationsHistory
+	other.Arguments = map[string]any{"content": "kept"}
+	raw, _ = json.Marshal(redactedLogParams(other))
+	assert.Contains(t, string(raw), "kept")
+}
+
+// TestUnitFilesUploadNeverLogsContent calls the tool through the real server
+// and checks every log entry, at every level the server writes.
+func TestUnitFilesUploadNeverLogsContent(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SLACK_MCP_FILES_UPLOAD_TOOL", "true")
+	t.Setenv("SLACK_MCP_APPROVALS_FILE", filepath.Join(home, "approvals.json"))
+
+	core, logs := observer.New(zap.DebugLevel)
+	p := newFakeProvider("acme")
+	p.SkipCache()
+	s := NewMCPServer(p, zap.New(core), nil)
+
+	call := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"files_upload","arguments":{` +
+		`"channel_id":"C1","content":"TOP-SECRET-TEXT","filename":"a.txt","initial_comment":"PRIVATE-COMMENT"}}}`
+	resp := s.server.HandleMessage(context.Background(), []byte(call))
+	require.NotNil(t, resp)
+
+	require.NotEmpty(t, logs.All())
+	for _, e := range logs.All() {
+		dump := e.Message
+		for k, v := range e.ContextMap() {
+			dump += " " + k + "=" + fmt.Sprint(v)
+		}
+		assert.NotContains(t, dump, "TOP-SECRET-TEXT", e.Message)
+		assert.NotContains(t, dump, "PRIVATE-COMMENT", e.Message)
+	}
+	var sawRequest bool
+	for _, e := range logs.All() {
+		if e.Message == "Request received" {
+			sawRequest = true
+		}
+	}
+	assert.True(t, sawRequest, "the request log line must still be written")
+}
+
+func (f fakeSlack) AuthTestContext(context.Context) (*slack.AuthTestResponse, error) {
+	return f.AuthTest()
 }

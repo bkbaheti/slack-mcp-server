@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -43,7 +44,47 @@ var protectedHomeFolders = []string{
 	"Library/Application Support/Firefox",
 }
 
-var protectedAbsoluteFolders = []string{"/etc", "/private/etc"}
+// protectedAbsoluteFolders are protected as they are. /dev and /proc also
+// close the door on /dev/fd/N, which is a regular file on macOS.
+var protectedAbsoluteFolders = []string{"/etc", "/private/etc", "/dev", "/proc"}
+
+// caseInsensitiveFS says that paths are compared without case, as on the
+// default macOS and Windows file systems. EvalSymlinks keeps the case the
+// caller gave, so $HOME/.SSH would otherwise slip past a case-sensitive check.
+// It is a variable so tests can switch it.
+var caseInsensitiveFS = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+
+func pathParts(p string) []string {
+	var parts []string
+	for _, part := range strings.Split(filepath.ToSlash(filepath.Clean(p)), "/") {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return parts
+}
+
+func samePart(a, b string) bool {
+	if caseInsensitiveFS {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// insideFold reports whether target is dir or below it, comparing whole path
+// parts, without case where the file system ignores it.
+func insideFold(dir, target string) bool {
+	d, t := pathParts(dir), pathParts(target)
+	if len(t) < len(d) {
+		return false
+	}
+	for i := range d {
+		if !samePart(d[i], t[i]) {
+			return false
+		}
+	}
+	return true
+}
 
 var prohibitedExtensions = []string{
 	".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".kdb",
@@ -63,6 +104,9 @@ type uploadGuard struct {
 	home          string
 	maxBytes      int64
 	extraDenyExts []string
+	// extraProtected are this server's own files outside ~/.config/slack-mcp:
+	// the workspaces file (it holds tokens) and the approvals file.
+	extraProtected []string
 }
 
 // newUploadGuard reads the upload limits from the environment. The home
@@ -80,6 +124,16 @@ func newUploadGuard() (*uploadGuard, error) {
 			return nil, fmt.Errorf("%s must be a positive number of bytes, got %q", envFilesUploadMaxBytes, raw)
 		}
 		g.maxBytes = n
+	}
+	if wf := strings.TrimSpace(os.Getenv("SLACK_MCP_WORKSPACES_FILE")); wf != "" {
+		if abs, err := filepath.Abs(wf); err == nil {
+			g.extraProtected = append(g.extraProtected, abs)
+		}
+	}
+	if af, err := approvals.ResolvePath(os.Getenv("SLACK_MCP_APPROVALS_FILE")); err == nil {
+		if abs, err := filepath.Abs(af); err == nil {
+			g.extraProtected = append(g.extraProtected, abs)
+		}
 	}
 	for _, e := range strings.Split(os.Getenv(envFilesUploadDenyExtension), ",") {
 		e = strings.ToLower(strings.TrimSpace(e))
@@ -154,12 +208,15 @@ func (g *uploadGuard) protectedRoots() []string {
 	for _, a := range protectedAbsoluteFolders {
 		add(a)
 	}
+	for _, x := range g.extraProtected {
+		add(x)
+	}
 	return roots
 }
 
 func hasGitComponent(p string) bool {
 	for _, part := range strings.Split(filepath.ToSlash(p), "/") {
-		if part == ".git" {
+		if samePart(part, ".git") {
 			return true
 		}
 	}
@@ -173,7 +230,7 @@ func (g *uploadGuard) checkLocation(p string) error {
 		return fmt.Errorf("files inside a .git folder are never uploaded: %s", p)
 	}
 	for _, root := range g.protectedRoots() {
-		if approvals.PathInside(root, p) {
+		if insideFold(root, p) {
 			return fmt.Errorf("files in %s are never uploaded: it is a protected location", root)
 		}
 	}
@@ -220,18 +277,24 @@ func (g *uploadGuard) resolveFile(path string) (string, error) {
 	return resolved, nil
 }
 
+// descriptorPathFn is a variable so tests can make it fail.
+var descriptorPathFn = descriptorPath
+
 // openChecked opens an already-resolved file and checks it again on the open
 // descriptor: a path swapped after resolveFile cannot slip through, because
-// everything after this works off the descriptor. Adapted from upstream
+// everything after this works off the descriptor. It returns the descriptor,
+// its size and the descriptor's own real path, which has passed the location
+// and name checks again: a parent folder swapped for a symlink between the
+// first check and the open shows up there. Adapted from upstream
 // korotovsky/slack-mcp-server#334.
-func (g *uploadGuard) openChecked(resolved string) (*os.File, int64, error) {
+func (g *uploadGuard) openChecked(resolved string) (*os.File, int64, string, error) {
 	f, err := os.OpenFile(resolved, os.O_RDONLY|openUploadExtraFlags, 0)
 	if err != nil {
-		return nil, 0, fmt.Errorf("cannot open %q: %w", resolved, err)
+		return nil, 0, "", fmt.Errorf("cannot open %q: %w", resolved, err)
 	}
-	fail := func(err error) (*os.File, int64, error) {
+	fail := func(err error) (*os.File, int64, string, error) {
 		_ = f.Close()
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 
 	info, err := f.Stat()
@@ -241,15 +304,25 @@ func (g *uploadGuard) openChecked(resolved string) (*os.File, int64, error) {
 	if !info.Mode().IsRegular() {
 		return fail(fmt.Errorf("%q is not a regular file", resolved))
 	}
+	if n, ok := linkCount(info); ok && n > 1 {
+		return fail(fmt.Errorf("%q has %d hard links and is refused: a hard link can hide a protected file behind another name", resolved, n))
+	}
 	if err := g.checkSize(info.Size()); err != nil {
 		return fail(err)
 	}
 	if info.Size() == 0 {
 		return fail(fmt.Errorf("file %q is empty, Slack rejects zero-length uploads", resolved))
 	}
-	// The name must still lead to the file we hold, or it was swapped.
-	if now, err := os.Stat(resolved); err != nil || !os.SameFile(info, now) {
-		return fail(fmt.Errorf("%q changed while it was being opened", resolved))
+
+	real, err := descriptorPathFn(f, resolved)
+	if err != nil {
+		return fail(fmt.Errorf("cannot confirm where %q really is, refusing to upload it: %w", resolved, err))
 	}
-	return f, info.Size(), nil
+	if err := g.checkLocation(real); err != nil {
+		return fail(err)
+	}
+	if err := g.checkName(filepath.Base(real)); err != nil {
+		return fail(err)
+	}
+	return f, info.Size(), real, nil
 }

@@ -10,7 +10,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/korotovsky/slack-mcp-server/pkg/approvals"
 	"github.com/korotovsky/slack-mcp-server/pkg/provider"
@@ -32,9 +35,21 @@ const (
 	pathScopeFolder  = "folder"
 	pathScopeProject = "project"
 
-	errNeedsApprovalNoClient = "This upload needs your approval. Run it in an interactive Claude Code session, which asks you, or add the channel to SLACK_MCP_FILES_UPLOAD_TOOL."
-	errUserDenied            = "The user denied this upload. Do not retry it."
+	errNoApproval = "No approval was given (the approval request was cancelled or could not be shown, e.g. a non-interactive session). " +
+		"Ask the user to approve it in an interactive Claude Code session. Do not retry it now."
+	errUserDenied = "The user denied this upload. Do not retry it."
+
+	decisionNoAnswer = "no_answer"
 )
+
+// Time limits for talking to the client. A client that never answers must not
+// hold the tool call for ever. They are variables so tests can shorten them.
+var (
+	rootsTimeout       = 10 * time.Second
+	elicitationTimeout = 10 * time.Minute
+)
+
+var channelIDRe = regexp.MustCompile(`^[CDG][A-Z0-9]+$`)
 
 // UploadInteractor is how the upload tool talks to the human through the MCP
 // client: elicitation for the approval dialog and roots for the project. The
@@ -56,6 +71,10 @@ type FilesHandler struct {
 	conv        *ConversationsHandler
 	store       *approvals.Store
 	ui          UploadInteractor
+
+	teamMu   sync.Mutex
+	teamID   string
+	teamName string
 }
 
 // NewFilesHandler builds the upload handler. The conversations handler is used
@@ -168,6 +187,9 @@ func (fh *FilesHandler) parseUpload(ctx context.Context, request mcp.CallToolReq
 	if err != nil {
 		return nil, err
 	}
+	if !channelIDRe.MatchString(channel) {
+		return nil, fmt.Errorf("%q is not a Slack channel ID (like C0123456789, D0123456789 or G0123456789)", printable(channel))
+	}
 	if channelDeniedByConfig(cfg, channel) {
 		fh.logger.Warn("files_upload denied for channel", zap.String("channel", channel))
 		return nil, fmt.Errorf("files_upload is not allowed for channel %q, applied policy: %s", channel, cfg)
@@ -207,11 +229,12 @@ func (fh *FilesHandler) parseUpload(ctx context.Context, request mcp.CallToolReq
 		if err := guard.checkName(filename); err != nil {
 			return nil, err
 		}
-		f, size, err := guard.openChecked(resolved)
+		f, size, real, err := guard.openChecked(resolved)
 		if err != nil {
 			return nil, err
 		}
-		up.file, up.resolvedPath, up.size = f, resolved, size
+		// The descriptor's own path is the one that is approved and shown.
+		up.file, up.resolvedPath, up.size = f, real, size
 	} else {
 		if filename == "" || filename == "." || filename == string(filepath.Separator) {
 			return nil, errors.New("filename is required when uploading content")
@@ -241,11 +264,7 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 	var project, teamID, teamName string
 	if needChannel || needPath {
 		project = fh.project(ctx)
-		if ar, err := fh.apiProvider.Slack().AuthTest(); err == nil && ar != nil {
-			teamID, teamName = ar.TeamID, ar.Team
-		} else if err != nil {
-			fh.logger.Debug("auth.test unavailable for the approval check", zap.Error(err))
-		}
+		teamID, teamName = fh.team(ctx)
 	}
 	// Channel approvals are saved per team, so without a team ID they cannot
 	// be saved or matched.
@@ -275,16 +294,18 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 
 	if !fh.ui.SupportsElicitation(ctx) {
 		fh.logger.Warn("files_upload needs approval but the client cannot be asked", zap.String("channel", up.channel))
-		return errors.New(errNeedsApprovalNoClient)
+		return errors.New(errNoApproval + " Or add the channel to SLACK_MCP_FILES_UPLOAD_TOOL.")
 	}
 
 	scopes := fh.offeredScopes(guard, project, up, needPath, canPersist)
 	req := fh.buildElicitation(up, project, teamName, needChannel, needPath, canPersist, scopes)
 
-	res, err := fh.ui.Elicit(ctx, req)
+	ectx, cancel := context.WithTimeout(ctx, elicitationTimeout)
+	defer cancel()
+	res, err := fh.ui.Elicit(ectx, req)
 	if err != nil {
 		fh.logger.Warn("files_upload approval dialog failed", zap.Error(err))
-		return errors.New(errUserDenied)
+		return errors.New(errNoApproval)
 	}
 	decision, scope := parseAnswer(res, canPersist, scopes)
 	fh.logger.Info("files_upload approval answered",
@@ -308,15 +329,36 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 			return fmt.Errorf("the upload was approved but the approval could not be saved, so nothing was uploaded: %w", err)
 		}
 		return nil
+	case decisionNoAnswer:
+		return errors.New(errNoApproval)
 	default:
 		return errors.New(errUserDenied)
 	}
 }
 
+// team returns the team ID and name of this workspace. A successful answer is
+// kept, so the approval check does not call Slack on every upload.
+func (fh *FilesHandler) team(ctx context.Context) (string, string) {
+	fh.teamMu.Lock()
+	defer fh.teamMu.Unlock()
+	if fh.teamID != "" {
+		return fh.teamID, fh.teamName
+	}
+	ar, err := fh.apiProvider.Slack().AuthTestContext(ctx)
+	if err != nil || ar == nil {
+		fh.logger.Debug("auth.test unavailable for the approval check", zap.Error(err))
+		return "", ""
+	}
+	fh.teamID, fh.teamName = ar.TeamID, ar.Team
+	return fh.teamID, fh.teamName
+}
+
 // project returns the first root of the client as a resolved absolute folder,
 // or "" when there is none.
 func (fh *FilesHandler) project(ctx context.Context) string {
-	roots, err := fh.ui.Roots(ctx)
+	rctx, cancel := context.WithTimeout(ctx, rootsTimeout)
+	defer cancel()
+	roots, err := fh.ui.Roots(rctx)
 	if err != nil {
 		fh.logger.Debug("roots/list failed, no project", zap.Error(err))
 		return ""
@@ -401,38 +443,94 @@ func grantFor(scope, project, resolved string) *approvals.PathGrant {
 // printable keeps text that came from the model from reshaping the dialog.
 func printable(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		switch {
+		case r < 0x20 || r == 0x7f:
 			return '?'
+		case r >= 0x200B && r <= 0x200F, r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069, r == 0xFEFF:
+			return -1 // zero-width and bidi controls can disguise text
 		}
 		return r
 	}, s)
 }
 
+// channelLabel describes a channel for the dialog, like "DM @anna (D123)".
 func (fh *FilesHandler) channelLabel(channel string) string {
 	if cm := fh.apiProvider.ProvideChannelsMaps(); cm != nil {
 		if c, ok := cm.Channels[channel]; ok && c.Name != "" {
-			return fmt.Sprintf("%s (%s)", printable(c.Name), channel)
+			kind := "channel"
+			switch {
+			case c.IsIM:
+				kind = "DM"
+			case c.IsMpIM:
+				kind = "group DM"
+			}
+			return fmt.Sprintf("%s %s (%s)", kind, printable(c.Name), channel)
 		}
 	}
-	return channel
+	return printable(channel)
 }
 
+func humanBytes(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
+// buildElicitation writes the dialog. Claude Code shows only the first three
+// lines and collapses the rest, so those three say everything that matters:
+// what is sent where, which file, and what needs approval.
 func (fh *FilesHandler) buildElicitation(up *uploadRequest, project, teamName string, needChannel, needPath, canPersist bool, scopes []string) mcp.ElicitationRequest {
 	var b strings.Builder
-	b.WriteString("Slack file upload needs your approval.\n\n")
+
+	what := fmt.Sprintf("text %q", printable(up.filename))
+	if up.file != nil {
+		what = printable(filepath.Base(up.resolvedPath))
+	}
+	line1 := fmt.Sprintf("Upload %s (%s)", what, humanBytes(up.size))
+	if up.file != nil && up.filename != filepath.Base(up.resolvedPath) {
+		line1 += fmt.Sprintf(" as %q", printable(up.filename))
+	}
+	line1 += " to " + fh.channelLabel(up.channel)
+	if teamName != "" {
+		line1 += " in " + printable(teamName)
+	}
+	b.WriteString(line1 + "?\n")
+
+	if up.file != nil {
+		fmt.Fprintf(&b, "File: %s\n", printable(up.resolvedPath))
+	} else {
+		b.WriteString("File: none, text content typed by the assistant\n")
+	}
+
+	var need []string
+	if needChannel {
+		need = append(need, "channel")
+	}
+	if needPath {
+		need = append(need, "file location")
+	}
+	proj := "none (this client reported no folder, so approvals cannot be saved)"
+	if project != "" {
+		proj = printable(project)
+	}
+	fmt.Fprintf(&b, "Needs approval: %s. Project folder: %s\n", strings.Join(need, " and "), proj)
+
+	b.WriteString("\nDetails\n")
 	if teamName != "" {
 		fmt.Fprintf(&b, "Workspace: %s\n", printable(teamName))
 	}
 	fmt.Fprintf(&b, "Channel: %s%s\n", fh.channelLabel(up.channel), needsTag(needChannel))
-	if up.file != nil {
-		fmt.Fprintf(&b, "File: %s (%d bytes)%s\n", printable(up.resolvedPath), up.size, needsTag(needPath))
-	} else {
-		fmt.Fprintf(&b, "Text content: %s, %d bytes\n", printable(up.filename), up.size)
+	fmt.Fprintf(&b, "Size: %d bytes\n", up.size)
+	fmt.Fprintf(&b, "Name in Slack: %s\n", printable(up.filename))
+	if up.title != up.filename {
+		fmt.Fprintf(&b, "Title in Slack: %s\n", printable(up.title))
 	}
-	if project != "" {
-		fmt.Fprintf(&b, "Project folder: %s\n", printable(project))
-	} else {
-		b.WriteString("Project folder: none (this client reported no folder), so approvals cannot be saved.\n")
+	if up.file != nil {
+		fmt.Fprintf(&b, "File location%s\n", needsTag(needPath))
 	}
 
 	b.WriteString("\nOptions for decision:\n")
@@ -502,10 +600,14 @@ func needsTag(need bool) string {
 	return "  [already approved]"
 }
 
-// parseAnswer turns the dialog answer into a decision. Anything that is not an
-// accepted, valid answer is a denial.
+// parseAnswer turns the dialog answer into a decision. An explicit decline or
+// deny, and any invalid answer, is a denial. A cancel, or no answer, is
+// decisionNoAnswer: nobody said no.
 func parseAnswer(res *mcp.ElicitationResult, canPersist bool, scopes []string) (decision, scope string) {
-	if res == nil || res.Action != mcp.ElicitationResponseActionAccept {
+	if res == nil || res.Action == mcp.ElicitationResponseActionCancel {
+		return decisionNoAnswer, ""
+	}
+	if res.Action != mcp.ElicitationResponseActionAccept {
 		return decisionDeny, ""
 	}
 	content, ok := res.Content.(map[string]any)
@@ -538,7 +640,8 @@ func parseAnswer(res *mcp.ElicitationResult, canPersist bool, scopes []string) (
 func (fh *FilesHandler) upload(ctx context.Context, up *uploadRequest) (*mcp.CallToolResult, error) {
 	var reader io.Reader
 	if up.file != nil {
-		reader = up.file
+		// Exactly the size that was checked and shown, even if the file grows.
+		reader = io.NewSectionReader(up.file, 0, up.size)
 	} else {
 		reader = bytes.NewReader(up.data)
 	}

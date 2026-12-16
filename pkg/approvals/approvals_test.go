@@ -172,3 +172,38 @@ func TestUnitStoreWithoutPathFailsClosed(t *testing.T) {
 	assert.Error(t, err)
 	assert.Error(t, s.Save("/p", "T", "C", nil))
 }
+
+func TestUnitStoreRefusesGroupOrOtherWritableFile(t *testing.T) {
+	for _, mode := range []os.FileMode{0o620, 0o602, 0o666} {
+		path := filepath.Join(t.TempDir(), "a.json")
+		require.NoError(t, os.WriteFile(path, []byte(`{"version":1,"projects":{"/p":{"channels":{"T":["C"]}}}}`), 0o600))
+		require.NoError(t, os.Chmod(path, mode))
+		s := New(path)
+
+		ok, err := s.ChannelApproved("/p", "T", "C")
+		require.Error(t, err, "mode %o", mode)
+		assert.False(t, ok)
+		assert.Contains(t, err.Error(), "chmod 600")
+		require.Error(t, s.Save("/p", "T", "C2", nil))
+	}
+
+	// A file that only the owner can write, even if others can read, is fine.
+	path := filepath.Join(t.TempDir(), "a.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"version":1,"projects":{"/p":{"channels":{"T":["C"]}}}}`), 0o600))
+	require.NoError(t, os.Chmod(path, 0o644))
+	ok, err := New(path).ChannelApproved("/p", "T", "C")
+	require.NoError(t, err)
+	assert.True(t, ok)
+}
+
+func TestUnitStoreTightensExistingFolder(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "conf")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.Chmod(dir, 0o755))
+
+	require.NoError(t, New(filepath.Join(dir, "a.json")).Save("/p", "T", "C", nil))
+
+	di, err := os.Stat(dir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), di.Mode().Perm())
+}
