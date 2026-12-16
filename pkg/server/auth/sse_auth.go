@@ -21,15 +21,23 @@ func withAuthKey(ctx context.Context, auth string) context.Context {
 	return context.WithValue(ctx, authKey{}, auth)
 }
 
+// configuredAPIKey returns the API key from SLACK_MCP_API_KEY, falling back to
+// the deprecated SLACK_MCP_SSE_API_KEY (deprecated is true in that case). An
+// empty key means authentication is off.
+func configuredAPIKey() (key string, deprecated bool) {
+	if key = os.Getenv("SLACK_MCP_API_KEY"); key != "" {
+		return key, false
+	}
+	key = os.Getenv("SLACK_MCP_SSE_API_KEY")
+	return key, key != ""
+}
+
 // Authenticate checks if the request is authenticated based on the provided context.
 func validateToken(ctx context.Context, logger *zap.Logger) (bool, error) {
 	// no configured token means no authentication
-	keyA := os.Getenv("SLACK_MCP_API_KEY")
-	if keyA == "" {
-		keyA = os.Getenv("SLACK_MCP_SSE_API_KEY")
-		if keyA != "" {
-			logger.Warn("SLACK_MCP_SSE_API_KEY is deprecated, please use SLACK_MCP_API_KEY")
-		}
+	keyA, deprecated := configuredAPIKey()
+	if deprecated {
+		logger.Warn("SLACK_MCP_SSE_API_KEY is deprecated, please use SLACK_MCP_API_KEY")
 	}
 
 	if keyA == "" {
