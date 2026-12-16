@@ -233,6 +233,9 @@ type SlackAPI interface {
 	LeaveConversationContext(ctx context.Context, channelID string) (bool, error)
 	JoinConversationContext(ctx context.Context, channelID string) (*slack.Channel, string, []string, error)
 
+	// Used to start a DM with a person who has none yet (conversations.open).
+	OpenConversationContext(ctx context.Context, params *slack.OpenConversationParameters) (*slack.Channel, bool, bool, error)
+
 	// Used to get messages
 	GetConversationHistoryContext(ctx context.Context, params *slack.GetConversationHistoryParameters) (*slack.GetConversationHistoryResponse, error)
 	GetConversationRepliesContext(ctx context.Context, params *slack.GetConversationRepliesParameters) (msgs []slack.Message, hasMore bool, nextCursor string, err error)
@@ -324,6 +327,7 @@ type ApiProvider struct {
 	lastForcedChannelsRefresh time.Time
 	channelsMu                sync.RWMutex // protects lastForcedChannelsRefresh
 	fetchChannelsMu           sync.Mutex   // serializes fetchAndStoreChannels calls
+	openedDMs                 sync.Map     // DM ID -> Channel, for the DMs OpenDM started
 
 	// sleepFn waits for d or until ctx is done; nil means use the real timer.
 	// Injectable so tests can exercise 429 retries without real delays.
@@ -457,6 +461,10 @@ func (c *MCPSlackClient) LeaveConversationContext(ctx context.Context, channelID
 
 func (c *MCPSlackClient) JoinConversationContext(ctx context.Context, channelID string) (*slack.Channel, string, []string, error) {
 	return c.slackClient.JoinConversationContext(ctx, channelID)
+}
+
+func (c *MCPSlackClient) OpenConversationContext(ctx context.Context, params *slack.OpenConversationParameters) (*slack.Channel, bool, bool, error) {
+	return c.slackClient.OpenConversationContext(ctx, params)
 }
 
 func (c *MCPSlackClient) GetConversationsContext(ctx context.Context, params *slack.GetConversationsParameters) ([]slack.Channel, string, error) {
@@ -1634,6 +1642,97 @@ func (ap *ApiProvider) ProvideUsersMap() *UsersCache {
 func (ap *ApiProvider) ProvideChannelsMaps() *ChannelsCache {
 	// Atomic load - no lock needed, snapshot is immutable
 	return ap.channelsSnapshot.Load()
+}
+
+// FindDM returns the cached DM with the user, if there is one.
+func (ap *ApiProvider) FindDM(userID string) (Channel, bool) {
+	cm := ap.channelsSnapshot.Load()
+	if cm == nil {
+		return Channel{}, false
+	}
+	for _, c := range cm.Channels {
+		if c.IsIM && c.User == userID {
+			return c, true
+		}
+	}
+	return Channel{}, false
+}
+
+// OpenDM returns the DM with one user. A DM already in the channel cache is
+// used as is. Otherwise Slack's conversations.open starts it (it shows nothing
+// to the other person until a message is sent) and the new DM goes into the
+// channel cache, named like the other DMs: "@<handle>".
+func (ap *ApiProvider) OpenDM(ctx context.Context, userID string) (Channel, error) {
+	if c, ok := ap.FindDM(userID); ok {
+		return c, nil
+	}
+	opened, _, _, err := ap.client.OpenConversationContext(ctx, &slack.OpenConversationParameters{
+		Users:    []string{userID},
+		ReturnIM: true,
+	})
+	if err != nil {
+		return Channel{}, err
+	}
+	if opened == nil || opened.ID == "" {
+		return Channel{}, errors.New("Slack returned no conversation")
+	}
+
+	var users map[string]slack.User
+	if um := ap.usersSnapshot.Load(); um != nil {
+		users = um.Users
+	}
+	ch := mapChannel(opened.ID, opened.Name, opened.NameNormalized, "", "", userID, nil, 0,
+		true, false, false, false, users)
+
+	// Remember the DM's label apart from the cache: a refresh that replaces
+	// the snapshot can drop a DM Slack does not list yet, and the approval
+	// dialogs must still name the person.
+	ap.openedDMs.Store(ch.ID, ch)
+
+	// Copy on write, as the refreshes do, and retry if a refresh (or another
+	// OpenDM) replaced the snapshot while this copy was made.
+	for {
+		current := ap.channelsSnapshot.Load()
+		next := &ChannelsCache{
+			Channels:    make(map[string]Channel, len(current.Channels)+1),
+			ChannelsInv: make(map[string]string, len(current.ChannelsInv)+1),
+		}
+		for k, v := range current.Channels {
+			next.Channels[k] = v
+		}
+		for k, v := range current.ChannelsInv {
+			next.ChannelsInv[k] = v
+		}
+		next.Channels[ch.ID] = ch
+		next.ChannelsInv[ch.Name] = ch.ID
+		if ap.channelsSnapshot.CompareAndSwap(current, next) {
+			return ch, nil
+		}
+	}
+}
+
+// OpenedDM returns a DM that OpenDM started, even if a later cache refresh no
+// longer lists it. It is for naming the DM in a dialog.
+func (ap *ApiProvider) OpenedDM(id string) (Channel, bool) {
+	v, ok := ap.openedDMs.Load(id)
+	if !ok {
+		return Channel{}, false
+	}
+	return v.(Channel), true
+}
+
+// UserIDRe is the shape of a Slack user ID.
+var UserIDRe = regexp.MustCompile(`^[UW][A-Z0-9]{2,}$`)
+
+// SeedCachesForTest replaces the in-memory caches. It is a test seam: nothing
+// in production calls it. A nil argument leaves that cache as it is.
+func (ap *ApiProvider) SeedCachesForTest(users *UsersCache, channels *ChannelsCache) {
+	if users != nil {
+		ap.usersSnapshot.Store(users)
+	}
+	if channels != nil {
+		ap.channelsSnapshot.Store(channels)
+	}
 }
 
 func (ap *ApiProvider) IsReady() (bool, error) {

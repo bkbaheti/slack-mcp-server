@@ -54,6 +54,8 @@ Add a message to a public channel, private channel, or direct message (DM, or IM
 
 > **Note:** Posting messages is disabled by default for safety. To enable, set the `SLACK_MCP_ADD_MESSAGE_TOOL` environment variable. If set to a comma-separated list of channel IDs, posting is enabled only for those specific channels. See the Environment Variables section below for details.
 
+> **Starting a DM:** `channel_id` may also be a user ID (`Uxxxxxxxxxx`) or an `@handle` of a person you have no DM with yet. The server then starts the DM (Slack `conversations.open`, which shows nothing to the other person) and posts there. The channel list in `SLACK_MCP_ADD_MESSAGE_TOOL` is checked against the new `D...` ID. `conversations_update_message` and the other tools do not do this.
+
 - **Parameters:**
   - `channel_id` (string, required): ID of the channel in format `Cxxxxxxxxxx` or its name starting with `#...` or `@...` aka `#general` or `@username_dm`.
   - `thread_ts` (string, optional): Unique identifier of either a thread’s parent message or a message in the thread_ts must be the timestamp in format `1234567890.123456` of an existing message with 0 or more replies. Optional, if not provided the message will be added to the channel itself, otherwise it will be added to the thread.
@@ -243,6 +245,8 @@ Upload a local file, or text as a file, to a public channel, private channel or 
 
 > **Note:** Uploading is disabled by default. To enable it, set `SLACK_MCP_FILES_UPLOAD_TOOL` (or list `files_upload` in `SLACK_MCP_ENABLED_TOOLS`). The first time a channel or a file location is used in a project, you approve it in your Claude session, and the approval is saved for that project. See [Uploading files and approvals](#uploading-files-and-approvals).
 
+> **Starting a DM:** `channel_id` may also be a user ID (`Uxxxxxxxxxx`) or an `@handle` of a person you have no DM with yet. The server starts the DM first, then the usual policy and approval checks run on the new `D...` ID, and the dialog names the person (`DM @anna (D123)`).
+
 - **Parameters:**
   - `channel_id` (string, required): ID of the channel in format `Cxxxxxxxxxx` or its name starting with `#...` or `@...` aka `#general` or `@username_dm`.
   - `file_path` (string, one of `file_path` or `content`): Absolute path of a local file.
@@ -281,6 +285,8 @@ Delete a message that **you** sent. The tool first reads the message and refuses
 Save an **unsent** draft in a channel, DM or thread. Nothing is posted: the user reviews and sends it from Slack's "Drafts & sent". Optional local files are uploaded privately and only shared when the user sends the draft. Disabled unless `SLACK_MCP_DRAFTS_TOOL` is set or the tool is listed in `SLACK_MCP_ENABLED_TOOLS`.
 
 > **Note:** Slack only serves drafts to browser session tokens (`xoxc`/`xoxd`). With `SLACK_MCP_XOXC_TOKEN`/`SLACK_MCP_XOXD_TOKEN` this works as is. With an OAuth token in single-workspace mode, set `SLACK_MCP_SESSION_CREDS_COMMAND` to the path of an executable (no arguments) that prints `{"xoxc": "...", "d": "..."}`. Local files in `file_paths` go through the same checks and approvals as `files_upload`; see [Drafts and attachment approvals](#drafts-and-attachment-approvals).
+
+> **Starting a DM:** `channel_id` may also be a user ID (`Uxxxxxxxxxx`) or an `@handle` of a person you have no DM with yet. The server starts the DM first, then the `SLACK_MCP_DRAFTS_TOOL` list is checked against the new `D...` ID.
 
 - **Parameters:**
   - `channel_id` (string, required): Channel or DM ID, or `#name` / `@username_dm`.
@@ -346,7 +352,7 @@ For each call the server decides in this order:
 Write tools never use `default_workspace`. They need an explicit `workspace` or a channel that exists in exactly one workspace. Two more safety rules apply to write tools:
 
 - A write is placed from the channel only when every configured workspace is ready. If one is still loading its caches, or is in error, the call fails with `workspace hw is not ready (starting); pass workspace explicitly`, because that workspace could hold the same channel name or ID. Read tools keep inferring from the ready workspaces.
-- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The write tools are `conversations_add_message`, `conversations_update_message`, `conversations_delete_message`, `files_upload`, `drafts_create`, `drafts_delete`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
+- If you pass `workspace` and `channel_id` is a channel ID that is not in that workspace's cache but is in another ready workspace's cache, the call fails (`channel C123 belongs to workspace pro, not hw`). The same holds for a user ID (`user U123 belongs to workspace pro, not hw`). Without `workspace`, a user ID, or an `@handle` that is no DM or channel anywhere, is looked up in each workspace's users cache; exactly one match picks that workspace, more than one is an error. The write tools are `conversations_add_message`, `conversations_update_message`, `conversations_delete_message`, `files_upload`, `drafts_create`, `drafts_delete`, `reactions_add`, `reactions_remove`, `conversations_mark`, `conversations_join`, `conversations_leave`, `usergroups_create`, `usergroups_update`, `usergroups_users_update`, `usergroups_me`, `saved_update` and `saved_clear_completed`. Tools without a `channel_id` (such as `usergroups_update` and `saved_update`) always need `workspace`. Because `channel_id` is read from the cache, a channel that is not cached yet (or any call under `--no-cache`) needs `workspace` too.
 
 Search tools and unread tracking are not available for bot tokens, and saved items need `xoxc`/`xoxd` tokens. In multi-workspace mode such a tool is listed if at least one configured workspace can use it (decided from the token types in the file, not from which workspaces have started); a call routed to a workspace that cannot returns a clear error. The set of tools and the `workspace` enum never change while the server runs. The team names in the `workspace` description are those known when the server starts.
 

@@ -1578,6 +1578,78 @@ func isChannelAllowed(channel string) bool {
 	return isChannelAllowedForConfig(channel, os.Getenv("SLACK_MCP_ADD_MESSAGE_TOOL"))
 }
 
+// resolveStartChannel is resolveChannelID for the tools that can start a
+// conversation (conversations_add_message, files_upload, drafts_create). The
+// argument may also name a person: a user ID, or an @handle that is not an
+// existing DM but is a user. The DM with that person is then found in the
+// channel cache or started with conversations.open, and its D... ID returned.
+// The tool's own policy and approval checks run on that ID afterwards.
+func (ch *ConversationsHandler) resolveStartChannel(ctx context.Context, channel string) (string, error) {
+	var userID, handle string
+	switch {
+	case provider.UserIDRe.MatchString(channel):
+		userID = channel
+	case strings.HasPrefix(channel, "@"):
+		if cm := ch.apiProvider.ProvideChannelsMaps(); cm != nil {
+			if id, ok := cm.ChannelsInv[channel]; ok {
+				return cm.Channels[id].ID, nil
+			}
+		}
+		handle = strings.TrimPrefix(channel, "@")
+		um := ch.apiProvider.ProvideUsersMap()
+		if um == nil || um.UsersInv[handle] == "" {
+			// Not a person we know: the old lookup, with its cache refresh.
+			id, err := ch.resolveChannelID(ctx, channel)
+			var nf *channelNotFoundError
+			if errors.As(err, &nf) {
+				return "", fmt.Errorf("no channel or user named %q%s", channel, ch.workspaceSuffix())
+			}
+			return id, err
+		}
+		userID = um.UsersInv[handle]
+	default:
+		return ch.resolveChannelID(ctx, channel)
+	}
+
+	if _, ok := ch.apiProvider.FindDM(userID); !ok {
+		// A user missing from the users cache may be new: ask Slack for them.
+		um := ch.apiProvider.ProvideUsersMap()
+		if um == nil {
+			um = &provider.UsersCache{}
+		}
+		if _, known := um.Users[userID]; !known {
+			if _, err := ch.apiProvider.PatchUser(ctx, userID); err != nil {
+				return "", fmt.Errorf("no channel or user named %q%s", channel, ch.workspaceSuffix())
+			}
+		}
+	}
+	label := channel
+	if handle != "" {
+		label = "@" + handle
+	} else if u, ok := ch.apiProvider.ProvideUsersMap().Users[userID]; ok && u.Name != "" {
+		label = "@" + u.Name
+	}
+	dm, err := ch.apiProvider.OpenDM(ctx, userID)
+	if err != nil {
+		ch.logger.Warn("Could not start a DM", zap.String("user", userID), zap.Error(err))
+		return "", fmt.Errorf("could not start a DM with %s: %w", label, err)
+	}
+	return dm.ID, nil
+}
+
+func (ch *ConversationsHandler) workspaceSuffix() string {
+	if ca, err := ch.apiProvider.CachedAuth(); err == nil && ca != nil && ca.Team != "" {
+		return " in workspace " + ca.Team
+	}
+	return ""
+}
+
+// channelNotFoundError is resolveChannelID's answer for a name that no cache
+// holds, even after a refresh.
+type channelNotFoundError struct{ msg string }
+
+func (e *channelNotFoundError) Error() string { return e.msg }
+
 func (ch *ConversationsHandler) resolveChannelID(ctx context.Context, channel string) (string, error) {
 	if !strings.HasPrefix(channel, "#") && !strings.HasPrefix(channel, "@") {
 		return channel, nil
@@ -1617,7 +1689,7 @@ func (ch *ConversationsHandler) resolveChannelID(ctx context.Context, channel st
 	if !ok {
 		ch.logger.Error("Channel not found even after cache refresh",
 			zap.String("channel", channel))
-		return "", fmt.Errorf("channel %q not found", channel)
+		return "", &channelNotFoundError{fmt.Sprintf("channel %q not found", channel)}
 	}
 
 	ch.logger.Debug("Channel found after cache refresh",
@@ -1859,7 +1931,7 @@ func (ch *ConversationsHandler) parseParamsToolAddMessage(ctx context.Context, r
 		ch.logger.Error("channel_id missing in add-message params")
 		return nil, errors.New("channel_id must be a string")
 	}
-	channel, err := ch.resolveChannelID(ctx, channel)
+	channel, err := ch.resolveStartChannel(ctx, channel)
 	if err != nil {
 		ch.logger.Error("Channel not found", zap.String("channel", channel), zap.Error(err))
 		return nil, err

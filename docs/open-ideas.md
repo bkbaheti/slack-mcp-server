@@ -47,6 +47,10 @@ None of these is a safety problem. Each fails closed or is cosmetic.
 - `install-local --unset NAME` is overridden when NAME is also set in the shell; the install test can be affected by exported variables.
 - The `SLACK_MCP_DRAFTS_TOOL` rows in the README and docs/03 env tables still describe only `drafts_create`; the `drafts_delete` tool description does not mention the confirmation.
 - `SLACK_MCP_MARK_TOOL` is documented as off by default, but `conversations_mark` is always registered (upstream).
+- Starting a DM uses the standard Slack client only. It works with our browser-session tokens, but is untested on Enterprise Grid and edge-only workspaces.
+- A background channels refresh can drop a just-opened DM from the cache; the next send calls `conversations.open` again (safe). The in-memory record of opened DMs is never cleared (tiny).
+- Sending to an unknown `@handle` still forces one channel-list refresh before the error (old behaviour; opens nothing).
+- Four `TestIntegration*` tests fail instead of skipping when no Slack tokens are set.
 
 ## Done
 
@@ -61,3 +65,4 @@ All built on 16 Dec 2026, one PR each on the fork, reviewed and tested live with
 7. **Edit and delete messages.** [#8](https://github.com/bkbaheti/slack-mcp-server/pull/8): `conversations_update_message` (upstream [#303](https://github.com/korotovsky/slack-mcp-server/pull/303)) and `conversations_delete_message` (own messages only, with confirmation).
 8. **Drafts.** [#9](https://github.com/bkbaheti/slack-mcp-server/pull/9): `drafts_create`, `drafts_list`, `drafts_delete` (upstream [#376](https://github.com/korotovsky/slack-mcp-server/pull/376)), with the same attachment approvals.
 9. **Final review fixes.** Hardened approval dialogs, confirmation for draft deletes, install-local keeps settings, no message text in logs, more.
+10. **Start a DM when sending.** `conversations_add_message`, `files_upload` and `drafts_create` accept a person (user ID or `@handle`) and start a DM if there is none. Policy and approval checks run on the new DM, and the dialog names the person. Found when sending a file to a colleague failed (17 Dec 2026).

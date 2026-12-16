@@ -208,7 +208,7 @@ func (fh *FilesHandler) parseUpload(ctx context.Context, request mcp.CallToolReq
 	if channel == "" {
 		return nil, errors.New("channel_id must be a string")
 	}
-	channel, err := fh.conv.resolveChannelID(ctx, channel)
+	channel, err := fh.conv.resolveStartChannel(ctx, channel)
 	if err != nil {
 		return nil, err
 	}
@@ -512,6 +512,10 @@ func channelLabelFor(p *provider.ApiProvider, channel string) string {
 			}
 			return fmt.Sprintf("%s %s (%s)", kind, printable(c.Name), channel)
 		}
+	}
+	// A DM this server started may have dropped out of the cache since.
+	if c, ok := p.OpenedDM(channel); ok && c.Name != "" {
+		return fmt.Sprintf("DM %s (%s)", printable(c.Name), channel)
 	}
 	return printable(channel)
 }
