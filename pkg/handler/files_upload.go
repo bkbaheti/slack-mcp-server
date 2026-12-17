@@ -77,7 +77,9 @@ type FilesHandler struct {
 }
 
 // teamLookup remembers the team ID and name of one workspace, so the approval
-// check does not call Slack on every request.
+// check does not look it up on every request. It reads the auth.test answer
+// saved at startup and never calls Slack, so an approval dialog cannot stall
+// on a slow Slack call.
 type teamLookup struct {
 	mu   sync.Mutex
 	id   string
@@ -85,16 +87,17 @@ type teamLookup struct {
 }
 
 // get returns the team ID and name of the workspace of p, or empty strings
-// when Slack does not answer. Only a successful answer is kept.
-func (t *teamLookup) get(ctx context.Context, p *provider.ApiProvider, logger *zap.Logger) (string, string) {
+// when the cached auth.test answer is not available. Only a successful
+// answer is kept.
+func (t *teamLookup) get(p *provider.ApiProvider, logger *zap.Logger) (string, string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.id != "" {
 		return t.id, t.name
 	}
-	ar, err := p.Slack().AuthTestContext(ctx)
+	ar, err := p.CachedAuth()
 	if err != nil || ar == nil {
-		logger.Debug("auth.test unavailable for the approval check", zap.Error(err))
+		logger.Debug("auth.test answer unavailable for the approval check", zap.Error(err))
 		return "", ""
 	}
 	t.id, t.name = ar.TeamID, ar.Team
@@ -286,7 +289,7 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 	var project, teamID, teamName string
 	if needChannel || needPath {
 		project = fh.project(ctx)
-		teamID, teamName = fh.team(ctx)
+		teamID, teamName = fh.team()
 	}
 	// Channel approvals are saved per team, so without a team ID they cannot
 	// be saved or matched.
@@ -328,8 +331,8 @@ func (fh *FilesHandler) authorise(ctx context.Context, up *uploadRequest, cfg st
 		errNoApproval+" Or add the channel to SLACK_MCP_FILES_UPLOAD_TOOL.", errUserDenied)
 }
 
-func (fh *FilesHandler) team(ctx context.Context) (string, string) {
-	return fh.teamInfo.get(ctx, fh.apiProvider, fh.logger)
+func (fh *FilesHandler) team() (string, string) {
+	return fh.teamInfo.get(fh.apiProvider, fh.logger)
 }
 
 // project returns the first root of the client as a resolved absolute folder,
@@ -490,6 +493,11 @@ func previewRunes(s string, n int) string {
 // elicitationTimeout, so a client that never answers cannot hold a tool call
 // for ever. Both the upload and the delete confirmation use it.
 func askHuman(ctx context.Context, ui UploadInteractor, req mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+	// mcp-go may still queue the request when ctx is already done, and the
+	// client would then show a dialog that nobody waits for.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ectx, cancel := context.WithTimeout(ctx, elicitationTimeout)
 	defer cancel()
 	return ui.Elicit(ectx, req)

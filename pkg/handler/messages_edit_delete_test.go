@@ -383,7 +383,7 @@ func TestUnitDeleteMessagePolicyAndDefaults(t *testing.T) {
 		require.Error(t, err)
 		assert.Empty(t, e.slack.calls)
 	})
-	t.Run("who am I is asked once", func(t *testing.T) {
+	t.Run("who am I comes from the cached auth, not a live call", func(t *testing.T) {
 		e := newMessagesEnv(t)
 		e.ui.supports = false
 		e.slack.history = []map[string]any{msg(testTs, "UME", "x")}
@@ -391,7 +391,8 @@ func TestUnitDeleteMessagePolicyAndDefaults(t *testing.T) {
 			_, err := e.del(map[string]any{"channel_id": "C123", "ts": testTs})
 			require.NoError(t, err)
 		}
-		assert.Equal(t, 1, *e.auths)
+		assert.Equal(t, 0, *e.auths, "AuthTestContext must not be called")
+		assert.True(t, e.slack.called("/chat.delete"))
 	})
 }
 

@@ -84,7 +84,7 @@ func (mh *MessagesHandler) ConversationsDeleteMessageHandler(ctx context.Context
 		return nil, err
 	}
 
-	auth, err := mh.authTest(ctx)
+	auth, err := mh.authTest()
 	if err != nil {
 		return nil, fmt.Errorf("cannot find out who you are in Slack, so nothing was deleted: %w", err)
 	}
@@ -142,15 +142,16 @@ func (mh *MessagesHandler) parseParams(ctx context.Context, request mcp.CallTool
 	return &deleteMessageParams{channel: channel, ts: ts, threadTs: threadTs}, nil
 }
 
-// authTest returns who this token is. A successful answer is kept, so
-// deletes do not call Slack for it every time.
-func (mh *MessagesHandler) authTest(ctx context.Context) (*slack.AuthTestResponse, error) {
+// authTest returns who this token is, from the auth.test answer saved at
+// startup. It does not call Slack, so a delete cannot stall on it. A
+// successful answer is kept.
+func (mh *MessagesHandler) authTest() (*slack.AuthTestResponse, error) {
 	mh.authMu.Lock()
 	defer mh.authMu.Unlock()
 	if mh.auth != nil {
 		return mh.auth, nil
 	}
-	ar, err := mh.apiProvider.Slack().AuthTestContext(ctx)
+	ar, err := mh.apiProvider.CachedAuth()
 	if err != nil {
 		return nil, err
 	}

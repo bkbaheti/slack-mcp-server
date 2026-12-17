@@ -48,6 +48,7 @@ None of these is a safety problem. Each fails closed or is cosmetic.
 - The `SLACK_MCP_DRAFTS_TOOL` rows in the README and docs/03 env tables still describe only `drafts_create`; the `drafts_delete` tool description does not mention the confirmation.
 - `SLACK_MCP_MARK_TOOL` is documented as off by default, but `conversations_mark` is always registered (upstream).
 - Starting a DM uses the standard Slack client only. It works with our browser-session tokens, but is untested on Enterprise Grid and edge-only workspaces.
+- A Slack call stalled past the 30-second client limit on 17 Dec (auth.test, right after a new Claude Code tab started; the client also left roots/list unanswered for that first call). Approval dialogs no longer make that call, but the cause of the stall is not known.
 - A background channels refresh can drop a just-opened DM from the cache; the next send calls `conversations.open` again (safe). The in-memory record of opened DMs is never cleared (tiny).
 - Sending to an unknown `@handle` still forces one channel-list refresh before the error (old behaviour; opens nothing).
 - Four `TestIntegration*` tests fail instead of skipping when no Slack tokens are set.

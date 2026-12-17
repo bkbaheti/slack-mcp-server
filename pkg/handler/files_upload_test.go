@@ -819,14 +819,28 @@ func TestUnitFilesUploadDialogFirstThreeLinesSayEverything(t *testing.T) {
 	assert.Contains(t, e.ui.asked[0].Params.Message, "Title in Slack: Notes")
 }
 
-func TestUnitFilesUploadAskedForTheTeamOnlyOnce(t *testing.T) {
+// The team name for the dialog comes from the cached auth, never from a live
+// auth.test call, which can stall and hold the dialog back.
+func TestUnitFilesUploadTeamLookupDoesNotCallAuthTest(t *testing.T) {
 	e := newFilesEnv(t)
 	e.ui.answer = accept(map[string]any{"decision": "allow_once"})
 	for i := 0; i < 3; i++ {
 		_, err := e.call(map[string]any{"channel_id": "C9", "content": "x", "filename": "a.txt"})
 		require.NoError(t, err)
 	}
-	assert.Equal(t, 1, *e.auths)
+	assert.Equal(t, 0, *e.auths, "AuthTestContext must not be called")
+	require.NotEmpty(t, e.ui.asked)
+	assert.Contains(t, e.ui.asked[0].Params.Message, "in Acme?")
+}
+
+func TestUnitAskHumanDoesNotAskWithACancelledContext(t *testing.T) {
+	ui := &fakeUI{supports: true, answer: respond(mcp.ElicitationResponseActionCancel)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res, err := askHuman(ctx, ui, mcp.ElicitationRequest{})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, res)
+	assert.Empty(t, ui.asked, "no dialog may be sent for a cancelled request")
 }
 
 func TestUnitFilesUploadServerOwnFilesAreProtected(t *testing.T) {

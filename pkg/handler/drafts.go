@@ -735,7 +735,7 @@ func (dh *DraftsHandler) confirmDraftChange(ctx context.Context, c draftChange, 
 	if !dh.ui.SupportsElicitation(ctx) {
 		return nil
 	}
-	res, err := askHuman(ctx, dh.ui, dh.buildDraftChangeElicitation(ctx, c, draft))
+	res, err := askHuman(ctx, dh.ui, dh.buildDraftChangeElicitation(c, draft))
 	if err != nil {
 		dh.logger.Warn("draft confirmation dialog failed", zap.Error(err))
 		return fmt.Errorf("No confirmation was given; the draft was not %s. Do not retry it now.", c.notDone)
@@ -770,13 +770,13 @@ func yesNoDecision(res *mcp.ElicitationResult, yes string) string {
 
 // buildDraftChangeElicitation writes the dialog. Claude Code shows only the
 // first three lines: what happens and where, and the start of the draft.
-func (dh *DraftsHandler) buildDraftChangeElicitation(ctx context.Context, c draftChange, draft map[string]any) mcp.ElicitationRequest {
+func (dh *DraftsHandler) buildDraftChangeElicitation(c draftChange, draft map[string]any) mcp.ElicitationRequest {
 	channelID, threadTS := draftDestination(draft)
 	line1 := c.verb + " your draft in " + channelLabelFor(dh.apiProvider, channelID)
 	if threadTS != "" {
 		line1 += " (thread " + printable(threadTS) + ")"
 	}
-	if _, teamName := dh.teamInfo.get(ctx, dh.apiProvider, dh.logger); teamName != "" {
+	if _, teamName := dh.teamInfo.get(dh.apiProvider, dh.logger); teamName != "" {
 		line1 += " in " + printable(teamName)
 	}
 
