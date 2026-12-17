@@ -87,7 +87,7 @@ func (dh *DraftsHandler) authoriseFiles(ctx context.Context, files []*localFile,
 	if canPersist {
 		scopes = offeredPathScopes(guard, project, needPaths)
 	}
-	_, teamName := dh.teamInfo.get(ctx, dh.apiProvider, dh.logger)
+	_, teamName := dh.teamInfo.get(dh.apiProvider, dh.logger)
 	req := buildDraftFilesElicitation(files, needs, needPaths, channelLabelFor(dh.apiProvider, channel), teamName, project, canPersist, scopes)
 
 	var sizes []int64
