@@ -375,6 +375,29 @@ One workspace failing does not stop the others, and the HTTP and SSE servers nev
 
 In multi-workspace mode the resources are registered once per configured workspace, using the configured name in the URI: `slack://hw/channels`, `slack://hw/users`, `slack://pro/channels`, `slack://pro/users`. In single-workspace mode the URI uses the Slack subdomain, as before.
 
+## When the browser tokens expire
+
+When the browser session ends, a workspace fails with `invalid_auth`. If you run the local macOS service (`make install-local`), get fresh tokens with one command:
+
+```bash
+make refresh-tokens
+```
+
+You need [uv](https://docs.astral.sh/uv/) and Google Chrome.
+
+- A Chrome window opens. Sign in to each workspace in it. You do this the first time, and again only when the session ends.
+- The first time, the script may ask which Slack team belongs to each workspace name. Type the number.
+- The script saves the new tokens and restarts the service. It says for each workspace whether it works.
+- The window keeps its own sign-in in `~/.config/slack-mcp/browser-profile`. Do not sign out there. That ends the server's session.
+- A backup of the workspaces file is kept next to it, as `<file>.bak-<date>-<time>`. Backups hold tokens. Delete old ones when you do not need them.
+- If you chose the wrong team, delete `~/.config/slack-mcp/token-refresh.json` and run it again.
+
+To only test the tokens you have, without a browser:
+
+```bash
+make refresh-tokens ARGS=--check
+```
+
 ## Resources
 
 The Slack MCP Server exposes two special directory resources for easy access to workspace metadata:

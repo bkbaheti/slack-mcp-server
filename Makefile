@@ -54,6 +54,10 @@ build: clean tidy format ## Build the project
 install-local: ## Build and run as a local macOS launchd service (ARGS="--show-key", "--dry-run", "--uninstall")
 	./scripts/install-local.sh $(ARGS)
 
+.PHONY: refresh-tokens
+refresh-tokens: ## Get fresh Slack browser tokens with Playwright and restart the local service (ARGS="--check", "--only hw", "--no-restart")
+	uv run scripts/refresh_tokens.py $(ARGS)
+
 .PHONY: build-all-platforms
 build-all-platforms: clean tidy format ## Build the project for all platforms
 	$(foreach os,$(OSES),$(foreach arch,$(ARCHS), \

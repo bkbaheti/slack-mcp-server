@@ -1,4 +1,5 @@
 .idea
+__pycache__/
 .env
 .users_cache.json
 .channels_cache.json
