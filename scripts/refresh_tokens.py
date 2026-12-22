@@ -755,6 +755,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Print each line at once, also when the output is not a terminal (make,
+    # a log file), so the sign-in instructions show before the wait.
+    sys.stdout.reconfigure(line_buffering=True)
     args = build_parser().parse_args(argv)
     state = {"written": False}
     try:
