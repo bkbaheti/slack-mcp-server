@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fcntl
 import json
 import os
 import plistlib
@@ -34,6 +35,8 @@ COOKIE_DOMAIN = ".slack.com"
 PLISTBUDDY = "/usr/libexec/PlistBuddy"
 
 RESTART_WAIT_SECONDS = 60
+LOCK_WAIT_SECONDS = 10
+KEEP_BACKUPS = 5
 
 
 def home() -> Path:
@@ -126,6 +129,70 @@ def backup_file(path: Path) -> Path:
         f.flush()
         os.fsync(f.fileno())
     return Path(candidate)
+
+
+def restore_backup(backup: Path, path: Path) -> None:
+    """Atomically put the backed up bytes back, mode 0600."""
+    data = backup.read_bytes()
+    path = Path(os.path.realpath(path))
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def prune_backups(path: Path, newest: Path, keep: int = KEEP_BACKUPS) -> None:
+    """Delete all but the newest backups that backup_file made of path; they
+    hold tokens. newest is always one of those kept."""
+    path = Path(path)
+    pattern = re.compile(re.escape(path.name) + r"\.bak-(\d{8}-\d{6})(?:-(\d+))?")
+    others = []
+    for candidate in path.parent.iterdir():
+        match = pattern.fullmatch(candidate.name)
+        if match and candidate != newest:
+            others.append((match[1], int(match[2] or 1), candidate))
+    for *_, old in sorted(others, reverse=True)[keep - 1 :]:
+        old.unlink(missing_ok=True)
+
+
+class FileLock:
+    """An exclusive lock on <path>.lock, so that only one run at a time reads
+    and rewrites the files. A second run waits, then fails."""
+
+    def __init__(self, path: Path, wait: float | None = None):
+        wait = LOCK_WAIT_SECONDS if wait is None else wait
+        self.fd = os.open(f"{os.path.realpath(path)}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    self.release()
+                    raise Fail(
+                        "another save is still running, nothing was changed; "
+                        "try again in a minute"
+                    ) from None
+                time.sleep(0.1)
+
+    def release(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.release()
 
 
 def load_workspaces(path: Path) -> dict:
@@ -321,8 +388,8 @@ def sync_user_agent(user_agent: str) -> tuple[bool, bool]:
     return bool(changes), "SLACK_MCP_USER_AGENT" in changes
 
 
-def log_record(line: str) -> tuple[str, str, object, str] | None:
-    """(time, message, workspace, error) of a server log line."""
+def log_record(line: str) -> tuple[str, str, dict] | None:
+    """(time, message, fields) of a server log line."""
     line = line.strip()
     if line.startswith("{"):  # JSON format, what the service writes
         try:
@@ -330,20 +397,17 @@ def log_record(line: str) -> tuple[str, str, object, str] | None:
         except ValueError:
             return None
         message = str(record.get("message") or record.get("msg") or "")
-        return (
-            str(record.get("timestamp") or ""),
-            message,
-            record.get("workspace"),
-            record.get("error", ""),
-        )
-    # console format: fields are separated by " | "
-    parts = line.split(" | ")
+        return str(record.get("timestamp") or ""), message, record
+    # console format: fields are separated by " | ", the last ones as JSON
+    head, separator, tail = line.partition(" | {")
+    parts = head.split(" | ")
     known = ("Workspace ", "Cache ", "Authenticated to Slack", "Creating HTTP server")
     message = next((p for p in parts if p.startswith(known)), "")
-    match = re.search(r'"workspace":\s*"([^"]*)"', line)
-    name = match.group(1) if match else None
-    match = re.search(r'"error":\s*"((?:[^"\\]|\\.)*)"', line)
-    return parts[0], message, name, match.group(1) if match else ""
+    try:
+        fields = json.loads("{" + tail) if separator else {}
+    except ValueError:
+        fields = {}
+    return parts[0], message, fields
 
 
 def parse_log_line(line: str) -> tuple[str, str, str] | None:
@@ -354,7 +418,8 @@ def parse_log_line(line: str) -> tuple[str, str, str] | None:
     record = log_record(line)
     if record is None:
         return None
-    _, message, name, error = record
+    _, message, fields = record
+    name = fields.get("workspace")
     if not isinstance(name, str):
         return None
     if message == "Workspace is fully ready":
@@ -367,7 +432,7 @@ def parse_log_line(line: str) -> tuple[str, str, str] | None:
         state = "retrying"
     else:
         return None
-    return name, state, clean(error, 200)
+    return name, state, clean(fields.get("error", ""), 200)
 
 
 def log_states(path: Path) -> dict[str, tuple[str, str]]:
@@ -391,6 +456,21 @@ def log_states(path: Path) -> dict[str, tuple[str, str]]:
     return {name: state[1:] for name, state in states.items()}
 
 
+def log_users(path: Path) -> dict[str, tuple[str, str]]:
+    """(team id, user) of the last time each workspace signed in."""
+    users: dict[str, tuple[str, str]] = {}
+    with open(path, "rb") as f:
+        for raw in f:
+            if b"Authenticated to Slack" not in raw:
+                continue
+            record = log_record(raw.decode("utf-8", "replace"))
+            if record and record[1] == "Authenticated to Slack":
+                name, team_id, user = (record[2].get(k) for k in ("workspace", "team_id", "user"))
+                if all(isinstance(v, str) for v in (name, team_id, user)):
+                    users[name] = (team_id, user)
+    return users
+
+
 def watch_log(
     path: Path,
     offset: int,
@@ -401,8 +481,10 @@ def watch_log(
 ) -> dict[str, tuple[str, str]]:
     """Read log lines written after offset until every name is ready or failed.
 
-    A retrying workspace may still come up, so it is waited for.
+    Only lines after "Creating HTTP server" count: before it, they can be the
+    old process's. A retrying workspace may still come up, so it is waited for.
     """
+    started = False
     status: dict[str, tuple[str, str]] = {}
     pending = b""
     deadline = clock() + timeout
@@ -417,8 +499,13 @@ def watch_log(
             chunk = b""
         offset += len(chunk)
         *lines, pending = (pending + chunk).split(b"\n")
-        for line in lines:
-            parsed = parse_log_line(line.decode("utf-8", "replace"))
+        for raw in lines:
+            line = raw.decode("utf-8", "replace")
+            record = log_record(line)
+            if record and record[1] == "Creating HTTP server":
+                started, status = True, {}
+                continue
+            parsed = parse_log_line(line) if started else None
             if parsed and parsed[0] in names:
                 status[parsed[0]] = parsed[1:]
         done = all(status.get(n, ("",))[0] in ("ready", "failed") for n in names)
@@ -453,20 +540,46 @@ def reload_service(sleep=time.sleep) -> subprocess.CompletedProcess:
     return result
 
 
+def run_restart(reload: bool, sleep=time.sleep) -> int:
+    """The launchctl steps of a restart. 0, or launchctl's exit code."""
+    if not reload:
+        target = f"gui/{os.getuid()}/{LABEL}"
+        result = launchctl("kickstart", "-k", target)
+        if result.returncode == 0 or launchctl("print", target).returncode == 0:
+            return result.returncode
+        # kickstart cannot start a service that is not loaded; load it.
+    return reload_service(sleep).returncode
+
+
+def spawn_restart(reload: bool) -> subprocess.Popen:
+    """run_restart in a process of its own session. Chrome can stop this host at
+    any time, and a service that was unloaded must still be loaded again."""
+    mode = "reload" if reload else "kickstart"
+    return subprocess.Popen(
+        [sys.executable, "-I", str(Path(__file__).resolve()), "--restart-service", mode],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
 def restart_service(
-    names: list[str], reload: bool = False, sleep=time.sleep
+    names: list[str], reload: bool = False, restarted=lambda: None
 ) -> tuple[dict[str, tuple[str, str]], Path]:
-    """Restart the service (reload: its plist changed) and wait for names."""
+    """Restart the service (reload: its plist changed) and wait for names.
+    restarted is called when launchctl is done, before the wait."""
     log = service_log_path()
     offset = log.stat().st_size if log.exists() else 0
     print(f"\nRestarting {LABEL} and waiting for it...")
-    if reload:
-        result = reload_service(sleep)
-    else:
-        result = launchctl("kickstart", "-k", f"gui/{os.getuid()}/{LABEL}")
-    if result.returncode != 0:
+    try:
+        code = spawn_restart(reload).wait(timeout=RESTART_WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        code = 0  # still at it; the log tells
+    restarted()
+    if code != 0:
         raise Fail(
-            f"the new tokens are saved, but the restart failed ({clean(result.stderr.strip())}). "
+            f"the new tokens are saved, but the restart failed (launchctl exit {code}). "
             "Run: make install-local"
         )
     return watch_log(log, offset, names), log
@@ -518,6 +631,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="read the server log since its last start; Slack is not called, "
         "so a sign-in that ended later is not seen",
     )
+    # Used by spawn_restart.
+    parser.add_argument("--restart-service", choices=("reload", "kickstart"), help=argparse.SUPPRESS)
     return parser
 
 
@@ -531,6 +646,8 @@ To see whether the server signed in at its last start: make check-tokens"""
 def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     args = build_parser().parse_args(argv)
+    if args.restart_service:
+        return run_restart(args.restart_service == "reload")
     if not args.check:
         print(POINTER)
         return 0

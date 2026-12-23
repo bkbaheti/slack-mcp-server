@@ -68,6 +68,11 @@ function tickRow(box, text) {
   return el("label", { className: "team" }, box, el("span", { textContent: text }));
 }
 
+function signedInAs(session) {
+  return el("p", { className: "hint",
+    textContent: session.user ? "Signed in as " + session.user : "" });
+}
+
 function usedRow(session, workspace) {
   const box = el("input", { type: "checkbox", checked: true, onchange: update });
   const moved = el("p", { className: "hint", hidden: true,
@@ -75,9 +80,18 @@ function usedRow(session, workspace) {
   const server = workspace.status === "unknown"
     ? workspace.detail
     : workspace.status + (workspace.detail ? " (" + workspace.detail + ")" : "");
+  // workspace.user: who the server last signed in as.
+  const other = Boolean(workspace.user && session.user && workspace.user !== session.user);
+  const otherUser = el("p", { className: "warning", hidden: !other,
+    textContent: other
+      ? "The server last signed in to " + workspace.name + " as " + workspace.user +
+        ". Saving makes it act as " + session.user + "."
+      : "" });
   usedRows.push({ id: session.id, workspace: workspace.name, box, moved, ticked: true });
   return el("div", { className: "row" },
     tickRow(box, label(session) + " \u2192 " + workspace.name),
+    signedInAs(session),
+    otherUser,
     el("p", { className: "hint", textContent: server ? "Server: " + server : "" }),
     moved);
 }
@@ -96,7 +110,7 @@ function newRow(session, suggested, names) {
       el("span", { textContent: "or use it for an existing workspace instead: " }), existing),
     warning);
   newRows.push({ id: session.id, team: session.name, box, details, name, existing, warning });
-  return el("div", { className: "row" }, tickRow(box, label(session)), details);
+  return el("div", { className: "row" }, tickRow(box, label(session)), signedInAs(session), details);
 }
 
 function signedOutRow(session, workspace) {

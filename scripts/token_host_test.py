@@ -5,6 +5,7 @@ real ones, on plists in the temp home.
 Run: uv run --with pytest pytest scripts/ -q
 """
 
+import fcntl
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import urllib.parse
 from pathlib import Path
 
@@ -46,6 +48,7 @@ def temp_home(tmp_path, monkeypatch):
     # Never the real launchd, whatever a test does.
     monkeypatch.setattr(rt, "restart_service", lambda *a, **k: pytest.fail("restart"))
     monkeypatch.setattr(rt, "launchctl", lambda *a: pytest.fail("launchctl"))
+    monkeypatch.setattr(rt, "spawn_restart", lambda *a: pytest.fail("spawn"))
     # Nothing may reach the network from this process.
     monkeypatch.setattr(socket.socket, "connect", lambda *a: pytest.fail("network"))
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: pytest.fail("network"))
@@ -160,12 +163,12 @@ def stored():
 
 
 def snapshot():
-    """Every file under the temp home, without the helper's log."""
+    """Every file under the temp home, without the helper's log and the lock."""
     home = rt.home()
     return {
         str(f.relative_to(home)): f.read_bytes()
         for f in home.rglob("*")
-        if f.is_file() and f != th.log_path()
+        if f.is_file() and f != th.log_path() and f.suffix != ".lock"
     }
 
 
@@ -332,6 +335,22 @@ def test_the_helper_cannot_call_slack():
 # --- list -------------------------------------------------------------------
 
 
+def signed_in(workspace, team_id, user):
+    return {"message": "Authenticated to Slack", "workspace": workspace, "team_id": team_id,
+            "user": user}
+
+
+def test_list_keeps_the_user_of_an_earlier_start():
+    setup(MAPPING)
+    write_log(
+        signed_in("hw", "T1", "first"),
+        signed_in("hw", "T1", "braj"),
+        {"message": "Creating HTTP server"},
+        {"message": "Workspace is unavailable", "workspace": "hw", "error": "invalid_auth"},
+    )
+    assert exchange(LIST)["workspaces"][0]["user"] == "braj"
+
+
 def write_log(*lines):
     rt.default_log_path().parent.mkdir(parents=True, exist_ok=True)
     rt.default_log_path().write_text("".join(json.dumps(x) + "\n" for x in lines))
@@ -342,8 +361,11 @@ def test_list_gives_the_workspaces_without_tokens():
     data = {"default_workspace": "pro", **workspaces()}
     path.write_text(json.dumps(data))
     write_log(
+        signed_in("hw", "T1", "old-user"),
+        signed_in("pro", "T9", "another-team"),  # not the team it points to now
         {"message": "Workspace is fully ready", "workspace": "bot"},  # before this start
         {"message": "Creating HTTP server"},
+        signed_in("hw", "T1", "braj"),
         {"message": "Workspace is fully ready", "workspace": "hw"},
         {"message": "Workspace is unavailable", "workspace": "pro",
          "error": f"invalid_auth {TOKEN_2}"},
@@ -353,10 +375,12 @@ def test_list_gives_the_workspaces_without_tokens():
         "ok": True,
         "default_workspace": "pro",
         "workspaces": [
-            {"name": "hw", "team_id": "T1", "domain": "old", "status": "working", "detail": ""},
-            {"name": "pro", "team_id": "T2", "domain": "proc", "status": "failed",
+            {"name": "hw", "team_id": "T1", "user": "braj", "domain": "old",
+             "status": "working", "detail": ""},
+            {"name": "pro", "team_id": "T2", "user": "", "domain": "proc", "status": "failed",
              "detail": "invalid_auth <redacted>"},
-            {"name": "bot", "team_id": None, "domain": None, "status": "unknown", "detail": ""},
+            {"name": "bot", "team_id": None, "user": "", "domain": None, "status": "unknown",
+             "detail": ""},
         ],
     }
     assert snapshot() == before
@@ -527,6 +551,126 @@ def test_a_failed_mapping_write_puts_the_workspaces_file_back(monkeypatch):
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
 
 
+def old_backups(path, count):
+    names = [f"{path.name}.bak-20260101-0000{i:02d}" for i in range(count)]
+    for name in names:
+        path.with_name(name).write_text("old")
+    return names
+
+
+def test_a_failed_mapping_write_restores_what_was_just_replaced(monkeypatch):
+    path = setup(MAPPING)
+    names = old_backups(path, 7)
+    edited = json.dumps({**workspaces(), "edited": "meanwhile"}).encode()
+    save_tokens = rt.save_tokens
+
+    def edited_meanwhile(*args):
+        path.write_bytes(edited)  # after the helper loaded the file
+        return save_tokens(*args)
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rt, "save_tokens", edited_meanwhile)
+    monkeypatch.setattr(rt, "save_settings", fail)
+    response = exchange(request(item("add", "new", NEW)))
+    assert "nothing was changed" in response["error"]
+    assert path.read_bytes() == edited
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    # nothing was saved, so no old backup is deleted
+    assert all(path.with_name(n).exists() for n in names)
+
+
+def test_a_restore_that_fails_is_told_as_it_is(monkeypatch):
+    path = setup(MAPPING)
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rt, "save_settings", fail)
+    monkeypatch.setattr(rt, "restore_backup", fail)
+    error = exchange(request(item("add", "new", NEW)))["error"]
+    assert "mapping was not written" in error and "nothing was changed" not in error
+    [backup] = path.parent.glob("workspaces.json.bak-*")
+    assert backup.name in error
+
+
+def test_only_the_five_newest_backups_are_kept():
+    path = setup(MAPPING)
+    names = old_backups(path, 7)
+    kept_by_hand = path.with_name("workspaces.json.bak-mine")
+    kept_by_hand.write_text("mine")
+    assert exchange(request(HW))["ok"] is True
+    left = sorted(f.name for f in path.parent.glob("workspaces.json.bak-2*"))
+    assert len(left) == 5
+    assert left[:4] == names[3:]
+    assert json.loads(path.with_name(left[4]).read_text()) == workspaces()
+    assert kept_by_hand.exists()
+
+
+def lock_file():
+    return rt.config_dir() / "workspaces.json.lock"
+
+
+def hold_the_lock():
+    fd = os.open(lock_file(), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+def is_locked():
+    try:
+        os.close(hold_the_lock())
+    except BlockingIOError:
+        return True
+    return False
+
+
+def test_a_second_run_waits_and_then_fails_clearly(monkeypatch):
+    setup(MAPPING)
+    install_plist()
+    fd = hold_the_lock()
+    monkeypatch.setattr(rt, "LOCK_WAIT_SECONDS", 0.3)
+    before = snapshot()
+    response = exchange(request(HW))
+    os.close(fd)
+    assert response["ok"] is False and "another save is still running" in response["error"]
+    assert snapshot() == before
+
+
+def test_a_second_run_goes_on_when_the_first_ends():
+    setup(MAPPING)
+    fd = hold_the_lock()
+    timer = threading.Timer(0.3, os.close, [fd])
+    timer.start()
+    response = exchange(request(HW))
+    timer.join()
+    assert response["ok"] is True and by_workspace(response)["hw"]["status"] == "updated"
+
+
+def test_the_files_and_the_restart_are_locked_but_not_the_wait(monkeypatch):
+    setup(MAPPING)
+    install_plist()
+    held = []
+    save_settings = rt.save_settings
+
+    def save(*args):
+        held.append(("mapping", is_locked()))
+        save_settings(*args)
+
+    def restart(names, reload=False, restarted=None):
+        held.append(("launchctl", is_locked()))
+        restarted()
+        held.append(("watch", is_locked()))
+        return {}, "server.log"
+
+    monkeypatch.setattr(rt, "save_settings", save)
+    monkeypatch.setattr(rt, "restart_service", restart)
+    assert exchange(request(item("add", "new", NEW)))["ok"] is True
+    assert held == [("mapping", True), ("launchctl", True), ("watch", False)]
+    assert stat.S_IMODE(os.stat(lock_file()).st_mode) == 0o600
+
+
 def test_an_unchanged_mapping_is_not_written(monkeypatch):
     setup({"hw": {"team_id": "T1", "domain": "arca"}})
     monkeypatch.setattr(rt, "save_settings", lambda *_: pytest.fail("written"))
@@ -559,7 +703,7 @@ def test_restart_outcomes(monkeypatch, state, status, detail):
     install_plist(SLACK_MCP_USER_AGENT=UA, SLACK_MCP_CUSTOM_TLS="1")
     seen = []
 
-    def restart(names, reload=False):
+    def restart(names, reload=False, restarted=None):
         seen.append((names, reload))
         return ({"hw": state} if state else {}), "server.log"
 
@@ -574,7 +718,7 @@ def test_every_applied_name_is_waited_for(monkeypatch):
     install_plist(SLACK_MCP_USER_AGENT=UA, SLACK_MCP_CUSTOM_TLS="1")
     seen = []
 
-    def restart(names, reload=False):
+    def restart(names, reload=False, restarted=None):
         seen.extend(names)
         return {"new": ("ready", "")}, "server.log"
 
@@ -589,7 +733,7 @@ def test_a_failed_restart_still_reports_the_saved_tokens(monkeypatch):
     path = setup(MAPPING)
     install_plist()
 
-    def restart(names, reload=False):
+    def restart(names, reload=False, restarted=None):
         raise rt.Fail(f"the new tokens are saved, but the restart failed ({TOKEN_1})")
 
     monkeypatch.setattr(rt, "restart_service", restart)
@@ -610,6 +754,7 @@ class Launchctl:
         self.calls = []
         self.loaded = True
         self.bootstrap_fails = bootstrap_fails
+        self.kickstart_fails = False
 
     def __call__(self, *args):
         self.calls.append(args)
@@ -620,19 +765,34 @@ class Launchctl:
             code = 0 if self.loaded else 113
         elif args[0] == "bootstrap" and self.bootstrap_fails:
             code = 5
+        elif args[0] == "kickstart" and (self.kickstart_fails or not self.loaded):
+            code = 113
         else:
             self.loaded = True
             with server_log().open("a") as f:
-                f.write(json.dumps({"message": "Workspace is fully ready", "workspace": "hw"}) + "\n")
+                for line in (
+                    {"message": "Creating HTTP server"},
+                    {"message": "Workspace is fully ready", "workspace": "hw"},
+                ):
+                    f.write(json.dumps(line) + "\n")
         return subprocess.CompletedProcess(args, code, "", "Input/output error" if code else "")
 
 
+class Child:
+    def __init__(self, code):
+        self.code = code
+
+    def wait(self, timeout=None):
+        return self.code
+
+
 def use(monkeypatch, launchctl):
-    """The real restart_service, on the fake launchd."""
+    """The real restart, on the fake launchd and without the child process."""
     monkeypatch.setattr(rt, "launchctl", launchctl)
+    monkeypatch.setattr(rt, "restart_service", REAL_RESTART)
     monkeypatch.setattr(
-        rt, "restart_service",
-        lambda names, reload=False: REAL_RESTART(names, reload, sleep=lambda _: None),
+        rt, "spawn_restart",
+        lambda reload: Child(rt.run_restart(reload, sleep=lambda _: None)),
     )
     return launchctl
 
@@ -684,6 +844,26 @@ def test_the_same_user_agent_only_restarts_the_service(monkeypatch):
     assert by_workspace(response)["hw"]["status"] == "updated_and_working"
     assert rt.plist_path().read_bytes() == before
     assert launchctl.calls == [("kickstart", "-k", TARGET)]
+
+
+def test_a_service_that_is_not_loaded_is_loaded(monkeypatch):
+    setup(MAPPING)
+    install_plist(SLACK_MCP_USER_AGENT=UA, SLACK_MCP_CUSTOM_TLS="1")
+    launchctl = use(monkeypatch, Launchctl())
+    launchctl.loaded = False
+    response = exchange(request(HW))
+    assert by_workspace(response)["hw"]["status"] == "updated_and_working"
+    assert [c[0] for c in launchctl.calls] == ["kickstart", "print", "bootout", "print", "bootstrap"]
+
+
+def test_a_failed_kickstart_of_a_loaded_service_is_reported(monkeypatch):
+    setup(MAPPING)
+    install_plist(SLACK_MCP_USER_AGENT=UA, SLACK_MCP_CUSTOM_TLS="1")
+    launchctl = use(monkeypatch, Launchctl())
+    launchctl.kickstart_fails = True
+    result = by_workspace(exchange(request(HW)))["hw"]
+    assert result["status"] == "failed_to_start" and "launchctl exit 113" in result["detail"]
+    assert [c[0] for c in launchctl.calls] == ["kickstart", "print"]
 
 
 def test_a_missing_custom_tls_is_set_and_reloads(monkeypatch):
@@ -779,10 +959,10 @@ def test_a_missing_workspaces_file_is_an_error():
 
 def run_host(temp_home, message):
     result = subprocess.run(
-        [sys.executable, str(HERE / "token_host.py"), "chrome-extension://abc/"],
+        [sys.executable, "-I", str(HERE / "token_host.py"), "chrome-extension://abc/"],
         input=th.encode_message(message),
         capture_output=True,
-        env={"HOME": str(temp_home), "PATH": "/usr/bin:/bin"},
+        env={"HOME": str(temp_home), "PATH": "/usr/bin"},  # no launchctl
         timeout=30,
     )
     assert result.returncode == 0 and result.stderr == b""

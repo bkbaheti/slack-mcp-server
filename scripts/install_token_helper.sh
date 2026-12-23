@@ -79,7 +79,7 @@ python="$(find_python)" || die "python3 3.10 or later not found (brew install py
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 wrapper_text() {
-  printf '#!/bin/sh\n# Written by scripts/install_token_helper.sh\nexec %s %s "$@"\n' \
+  printf '#!/bin/sh\n# Written by scripts/install_token_helper.sh\nexec %s -I %s "$@"\n' \
     "$(sq "$python")" "$(sq "$host")"
 }
 

@@ -385,7 +385,7 @@ When the browser session ends, a workspace fails with `invalid_auth`. If you run
 2. In Chrome, open `chrome://extensions` and turn on **Developer mode** (top right).
 3. Click **Load unpacked** and select the `extension/` folder of this repository.
 
-The helper runs from this checkout. If you move the folder, run `make install-token-helper` again. To remove it, run `make install-token-helper ARGS=--uninstall` and remove the extension in Chrome. After you update this repository, reload the extension in `chrome://extensions`. The helper refuses a request from another version.
+The helper runs from this checkout. If you move the folder, run `make install-token-helper` again. To remove it, run `make install-token-helper ARGS=--uninstall` and remove the extension in Chrome. After you update this repository, run `make install-token-helper` again and reload the extension in `chrome://extensions`. The helper refuses a request from another version.
 
 **Each time the tokens expire**
 
@@ -399,6 +399,8 @@ The helper runs from this checkout. If you move the folder, run `make install-to
 - **Not used yet**: other Slack workspaces you are signed in to. Nothing is saved for them unless you tick them.
 - **Signed out**: Slack workspaces whose sign-in did not pass the check, with Slack's error. Sign in again at the address shown, then open the popup again.
 - A line for each workspace name that has no matching sign-in in this Chrome.
+
+Each row says which Slack user you are signed in as. For a ticked row, the popup warns you when the server last signed in as another user, because saving makes it act as the user in Chrome.
 
 ### Add a workspace
 
@@ -414,10 +416,10 @@ The popup never deletes a workspace. To remove one, edit the workspaces file and
 
 The extension checks each token with Slack inside your Slack tab, so Slack sees your own Chrome. It does this when the popup opens and again when you save. If no Slack tab is open, it opens one in the background and closes it again. The helper never calls Slack. It takes the request as a whole: if one item is not valid, it says why and writes nothing. Otherwise it:
 
-1. Writes the workspaces file (mode `0600`). Before that it keeps a backup next to it, as `<file>.bak-<date>-<time>`. Backups hold tokens. Delete old ones when you do not need them.
+1. Writes the workspaces file (mode `0600`). Before that it keeps a backup next to it, as `<file>.bak-<date>-<time>`. Backups hold tokens. It keeps the five newest and deletes older ones.
 2. Writes `~/.config/slack-mcp/token-refresh.json`, which says which Slack team each workspace name means: `{ "workspaces": { "hw": { "team_id": "T0123456789", "domain": "example" } } }`. The team ID is the `T...` part of the address `https://app.slack.com/client/T.../...` when that workspace is open. The popup writes this file when you add or move a workspace. For a name that the file does not have, you can add it by hand or pick the name in the popup.
 3. Sets the service's `SLACK_MCP_USER_AGENT` to your Chrome's user agent and `SLACK_MCP_CUSTOM_TLS` to `1` in `~/Library/LaunchAgents/local.slack-mcp.plist`. It does not set `SLACK_MCP_CUSTOM_TLS` when the file has `SLACK_MCP_PROXY`, because the server refuses the two together.
-4. Restarts the service: it reloads it when step 3 changed the file, and only restarts it otherwise. If step 3 fails, it does not restart it.
+4. Restarts the service: it reloads it when step 3 changed the file or the service is not loaded, and only restarts it otherwise. If step 3 fails, it does not restart it. The restart runs apart from the helper, so it finishes also when you close Chrome meanwhile.
 
 The popup then shows for each workspace whether the server started it. The helper's log is `~/Library/Logs/slack-mcp/token-host.log`; it holds no tokens.
 

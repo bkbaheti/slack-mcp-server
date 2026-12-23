@@ -37,6 +37,7 @@ p:empty {
 }
 
 .row > .hint,
+.row > .warning,
 .details {
   margin-left: 24px;
 }

@@ -77,7 +77,7 @@ function world({ cookie = "xoxd-d%2F", cookieAfter, tabs = [{ id: 1 }], stored =
     scripting: { executeScript: async ({ target, func, args = [], world }) => {
       const value = target.tabId === 99 ? newStored : stored;
       const checking = func.name === "checkInPage";
-      assert.strictEqual(world, checking ? "MAIN" : undefined);
+      assert.strictEqual(world, undefined); // the isolated world, out of the page's reach
       if (checking && checkThrows) throw new Error("No tab with id");
       const page = {
         location: { origin }, localStorage: { getItem: () => value },
@@ -122,6 +122,9 @@ function world({ cookie = "xoxd-d%2F", cookieAfter, tabs = [{ id: 1 }], stored =
       },
     },
   };
+  chrome.runtime.id = "our-id";
+  chrome.runtime.getURL = (file) => "chrome-extension://our-id/" + file;
+  const popupSender = { id: "our-id", url: "chrome-extension://our-id/popup.html" };
   const printed = [];
   const context = {
     chrome, URL,
@@ -131,9 +134,9 @@ function world({ cookie = "xoxd-d%2F", cookieAfter, tabs = [{ id: 1 }], stored =
   };
   vm.runInNewContext(source("background.js"), context);
   const send = (message) => new Promise((resolve) => {
-    assert.strictEqual(listener(message, {}, (r) => resolve(plain(r))), true);
+    assert.strictEqual(listener(message, popupSender, (r) => resolve(plain(r))), true);
   });
-  return { log, send, clock, printed, listener: () => listener };
+  return { log, send, clock, printed, popupSender, listener: () => listener };
 }
 
 const SELECT = [{ id: "T1", action: "update", name: "hw" }, { id: "E3", action: "add", name: "org" }];
@@ -143,9 +146,9 @@ async function backgroundTests() {
   let w = world();
   let data = await w.send({ type: "load" });
   assert.deepStrictEqual(data, { workspaces: WORKSPACES, sessions: [
-    { id: "T1", name: "Arca", domain: "arca-fko4122", ok: true, error: "" },
-    { id: "T2", name: "Procedure", domain: "procedure-tech", ok: true, error: "" },
-    { id: "E3", name: "Org", domain: "org.enterprise", ok: true, error: "" }] });
+    { id: "T1", name: "Arca", domain: "arca-fko4122", ok: true, user: "me", error: "" },
+    { id: "T2", name: "Procedure", domain: "procedure-tech", ok: true, user: "me", error: "" },
+    { id: "E3", name: "Org", domain: "org.enterprise", ok: true, user: "me", error: "" }] });
   assert.deepStrictEqual(w.log.sent, [{ type: "list", version: 3 }]);
   helperAccepts(w.log.sent[0]);
   assert.deepStrictEqual(w.log.fetched, [APP_URL, APP_URL, APP_URL]);
@@ -250,7 +253,23 @@ async function backgroundTests() {
   assert.deepStrictEqual(await w.send({ type: "wait" }), { reply });
   w.clock.now += 60000;
   assert.deepStrictEqual(await w.send({ type: "state" }), { busy: false, last: null });
-  assert.strictEqual(w.listener()({ type: "constructor" }, {}, assert.fail), false);
+  assert.strictEqual(w.listener()({ type: "constructor" }, w.popupSender, assert.fail), false);
+
+  // only this extension's popup is answered
+  for (const sender of [
+    {},
+    { id: "another", url: w.popupSender.url },
+    { id: "our-id" },
+    { id: "our-id", url: "https://app.slack.com/client", tab: { id: 1 } },
+    { id: "our-id", url: "chrome-extension://our-id/other.html" },
+  ]) {
+    for (const type of ["load", "apply", "state", "wait"]) {
+      const message = { type, selections: SELECT };
+      assert.strictEqual(w.listener()(message, sender, assert.fail), false);
+    }
+  }
+  await settle();
+  assert.strictEqual(w.log.sent.length, 1); // the one run above
 }
 
 // --- popup.js ---------------------------------------------------------------
@@ -307,8 +326,8 @@ async function popup(send) {
 }
 
 const SESSIONS = [
-  { id: "T1", name: "Arca", domain: "arca-fko4122", ok: true, error: "" },
-  { id: "T2", name: "Procedure", domain: "procedure-tech", ok: true, error: "" },
+  { id: "T1", name: "Arca", domain: "arca-fko4122", ok: true, user: "braj", error: "" },
+  { id: "T2", name: "Procedure", domain: "procedure-tech", ok: true, user: "bb", error: "" },
   { id: "T3", name: "Hw two", domain: "hw-x", ok: true, error: "" },
   { id: "T4", name: "Hw three", domain: "hw-y", ok: true, error: "" },
   { id: "T5", name: "Gone", domain: "gone", ok: false, error: "invalid_auth" },
@@ -329,7 +348,8 @@ async function popupTests() {
   assert.ok(!groups.some((t) => t.startsWith("hw: no matching")));
 
   const used = p.row("Arca");
-  assert.strictEqual(used.text(), "Arca (arca-fko4122) \u2192 hw | Server: working");
+  assert.strictEqual(used.text(), "Arca (arca-fko4122) \u2192 hw | Signed in as braj | Server: working");
+  assert.match(p.row("Procedure").text(), /Signed in as bb/);
   assert.strictEqual(used.box.checked, true);
   const fresh = p.row("Procedure");
   assert.ok(!fresh.box.checked && fresh.details.hidden);
@@ -397,6 +417,18 @@ async function popupTests() {
   p = await popup(answers({ state: { busy: false, last: { error: "The helper stopped" } } }));
   assert.deepStrictEqual(p.shown("result"), ["The helper stopped"]);
   p.row("Arca");
+
+  // another user than the one the server last signed in as
+  for (const [lastUser, warns] of [["braj", false], ["", false], [undefined, false], ["admin", true]]) {
+    const workspaces = [{ ...WORKSPACES[0], user: lastUser }];
+    p = await popup(answers({ load: { workspaces, sessions: SESSIONS }, apply: done }));
+    const row = p.row("Arca");
+    assert.strictEqual(!row.warning.hidden, warns, String(lastUser));
+    if (warns) {
+      assert.strictEqual(row.warning.textContent,
+        "The server last signed in to hw as admin. Saving makes it act as braj.");
+    }
+  }
 
   // without the list or the sessions there is nothing to pick
   p = await popup(answers({ load: { listError: "no helper", sessions: SESSIONS } }));

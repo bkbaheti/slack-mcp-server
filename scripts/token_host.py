@@ -235,6 +235,11 @@ def list_workspaces(scrub: Scrubber) -> dict:
     except OSError:
         states, unread = {}, "the server log cannot be read"
 
+    try:
+        users = rt.log_users(rt.service_log_path())
+    except OSError:
+        users = {}
+
     workspaces = []
     for entry in data["workspaces"]:
         name = entry["name"]
@@ -250,9 +255,13 @@ def list_workspaces(scrub: Scrubber) -> dict:
             status, detail = "unknown", "signed in, not reported ready yet"
         else:
             status, detail = "unknown", unread
+        team_id = mapped_team(mapping, name)
+        # Who the server last signed in as, unless that was in another team.
+        signed_in_team, user = users.get(name, ("", ""))
         workspaces.append({
             "name": scrub(name, 80),
-            "team_id": mapped_team(mapping, name) or None,
+            "team_id": team_id or None,
+            "user": scrub(user, 100) if signed_in_team == team_id else "",
             "domain": domain if rt.valid_domain(domain) else None,
             "status": status,
             "detail": scrub(detail),
@@ -327,7 +336,7 @@ def find_problems(items: list[dict], data: dict, mapping: dict, scrub: Scrubber)
     return list(dict.fromkeys(problems))
 
 
-def save(path, data, settings_path, settings, d: str, items: list[dict], scrub) -> None:
+def save(path, settings_path, settings, d: str, items: list[dict], scrub) -> None:
     """Write the workspaces file and the mapping: both, or neither."""
     updates = {item["name"]: (item["team"]["token"], d) for item in items}
     added = [item["name"] for item in items if item["action"] == "add"]
@@ -348,18 +357,36 @@ def save(path, data, settings_path, settings, d: str, items: list[dict], scrub) 
         try:
             rt.save_settings(settings_path, settings)
         except (OSError, rt.Fail) as e:
-            rt.write_json_private(path, data)
-            raise rt.Fail(f"could not write {settings_path} ({e}); nothing was changed") from None
+            # What matters comes first: a long error text is cut at the end.
+            try:
+                rt.restore_backup(backup, path)
+            except OSError as again:
+                raise rt.Fail(
+                    f"the old workspaces file is at {backup}. The new one is in place but the "
+                    f"mapping was not written, and the old one could not be put back ({again}; {e})"
+                ) from None
+            raise rt.Fail(f"nothing was changed, could not write {settings_path}: {e}") from None
+    try:
+        rt.prune_backups(path, backup)
+    except OSError as e:
+        log(scrub, f"could not delete old backups: {scrub(e)}")
     done = ", ".join(f"{item['action']} {item['name']}" for item in items)
     log(scrub, f"saved ({done}) to {path}, old file at {backup}")
 
 
 def apply(d: str, user_agent: str, items: list[dict], scrub: Scrubber) -> dict:
+    # A missing file is reported as such, before a lock file is made next to it.
+    rt.load_workspaces(rt.service_workspaces_file())
+    with rt.FileLock(rt.service_workspaces_file()) as lock:
+        return locked_apply(d, user_agent, items, scrub, lock)
+
+
+def locked_apply(d: str, user_agent: str, items: list[dict], scrub: Scrubber, lock) -> dict:
     path, data, settings_path, settings = load_config(scrub)
     problems = find_problems(items, data, settings["workspaces"], scrub)
     if problems:
         return {"ok": False, "error": "nothing was changed", "problems": problems}
-    save(path, data, settings_path, settings, d, items, scrub)
+    save(path, settings_path, settings, d, items, scrub)
 
     results = {
         item["name"]: {
@@ -371,7 +398,7 @@ def apply(d: str, user_agent: str, items: list[dict], scrub: Scrubber) -> dict:
         }
         for item in items
     }
-    user_agent_updated = restart(user_agent, list(results), results, scrub)
+    user_agent_updated = restart(user_agent, list(results), results, scrub, lock.release)
     return {
         "ok": True,
         "user_agent_updated": user_agent_updated,
@@ -379,7 +406,7 @@ def apply(d: str, user_agent: str, items: list[dict], scrub: Scrubber) -> dict:
     }
 
 
-def restart(user_agent: str, names: list[str], results, scrub) -> bool:
+def restart(user_agent: str, names: list[str], results, scrub, restarted) -> bool:
     """Give the service the browser's user agent, restart it and record the
     outcome. True when the user agent was changed."""
 
@@ -399,7 +426,7 @@ def restart(user_agent: str, names: list[str], results, scrub) -> bool:
     if ua_changed:
         log(scrub, "the service's user agent now matches Chrome")
     try:
-        status, log_file = rt.restart_service(names, reload=changed)
+        status, log_file = rt.restart_service(names, reload=changed, restarted=restarted)
     except Exception as e:
         set_all("failed_to_start", e)
         return ua_changed

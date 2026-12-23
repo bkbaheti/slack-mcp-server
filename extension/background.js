@@ -1,8 +1,8 @@
 // Reads the Slack sign-ins from this Chrome, checks each with Slack from inside
-// the Slack page, and gives the ones the user picks to the helper on this Mac
+// the Slack tab, and gives the ones the user picks to the helper on this Mac
 // (scripts/token_host.py). It runs here, not in the popup, so that closing the
 // popup does not stop it. Nothing here logs or keeps a token, the popup never
-// gets one, and only the Slack page talks to Slack.
+// gets one, and only the Slack tab talks to Slack.
 "use strict";
 
 const HOST = "com.slack_mcp.tokens";
@@ -73,9 +73,11 @@ async function readFrom(tabId) {
   return parseTeams(frame && frame.result);
 }
 
-// Runs in the Slack page itself, so that each request is the browser's own, with
-// its cookies, user agent and TLS. Slack can end a browser session that is used
-// from anything else. Chrome copies only this function into the page, so it
+// Runs as this extension's content script in the Slack tab, so that each request
+// is the browser's own, with the page's origin, cookies, user agent and TLS:
+// Slack can end a browser session that is used from anything else. It runs in
+// the isolated world (the default), where the page's scripts cannot replace
+// fetch or navigator. Chrome copies only this function into the tab, so it
 // cannot use anything from outside it.
 async function checkInPage(teams) {
   if (location.origin !== "https://app.slack.com") return null;
@@ -129,7 +131,6 @@ async function checkTeams(tabId, signedIn, pick) {
   try {
     const [frame] = await chrome.scripting.executeScript({
       target: { tabId },
-      world: "MAIN",
       func: checkInPage,
       args: [teams.map(({ token, domain }) => ({ token, domain }))],
     });
@@ -221,7 +222,7 @@ async function readSessions() {
     const check = found.checks[i];
     const ok = check.ok && check.team_id === id;
     const error = ok ? "" : check.ok ? "signed in to another team" : check.error || "not ok";
-    return { id, name, domain, ok, error };
+    return { id, name, domain, ok, user: ok ? check.user : "", error };
   });
 }
 
@@ -295,6 +296,10 @@ function startApply(selections) {
   return running;
 }
 
+// Only the popup of this extension may ask for anything.
+const fromPopup = (sender) =>
+  sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL("popup.html");
+
 const handlers = {
   load: () => startLoad(),
   apply: (message) => startApply(message.selections),
@@ -303,7 +308,8 @@ const handlers = {
 };
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  const handler = message && Object.hasOwn(handlers, message.type) && handlers[message.type];
+  const handler = fromPopup(sender) && message && Object.hasOwn(handlers, message.type) &&
+    handlers[message.type];
   if (!handler) return false;
   handler(message).then(sendResponse, (e) => sendResponse({ error: explain(e) }));
   return true; // the answer comes later

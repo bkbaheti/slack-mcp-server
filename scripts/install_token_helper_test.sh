@@ -53,6 +53,7 @@ echo "$out" | grep -q "Load unpacked" || fail "load steps missing"
 [ -n "$(json "$manifest" '["description"]')" ] || fail "description"
 [ "$(stat -f %Lp "$wrapper")" = 700 ] || fail "wrapper mode"
 [ "$(stat -f %Lp "$(dirname "$wrapper")")" = 700 ] || fail "config dir mode"
+grep -q "^exec .*python[0-9.]*' -I '.*token_host.py' \"\$@\"\$" "$wrapper" || fail "wrapper lacks -I"
 
 # 5. the wrapper answers a ping with the PATH Chrome would give it
 ping() { # wrapper

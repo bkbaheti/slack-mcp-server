@@ -6,13 +6,20 @@ Run: uv run --with pytest pytest scripts/refresh_tokens_test.py -q
 
 import json
 import os
+import signal
 import socket
 import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
 import refresh_tokens as rt
 
+HERE = Path(__file__).resolve().parent
+REAL_SPAWN = rt.spawn_restart
 D_OLD = "xoxd-old%2Fcookie%3D%3D"
 D_NEW = "xoxd-new%2Fcookie%2Bvalue%3D%3D"
 
@@ -24,6 +31,7 @@ def temp_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     # Never the real launchd, and nothing on the network.
     monkeypatch.setattr(rt, "launchctl", lambda *a: pytest.fail("launchctl"))
+    monkeypatch.setattr(rt, "spawn_restart", lambda *a: pytest.fail("spawn"))
     monkeypatch.setattr(socket.socket, "connect", lambda *a: pytest.fail("network"))
     return home
 
@@ -267,11 +275,15 @@ class Clock:
         self.now += seconds
 
 
+START = line("Creating HTTP server", None)
+
+
 def test_watch_log_reads_only_new_lines_for_the_named_workspaces(tmp_path):
     log = tmp_path / "server.log"
-    log.write_text(line("Workspace is fully ready", "hw") + "\n")
+    log.write_text(START + "\n" + line("Workspace is fully ready", "hw") + "\n")
     offset = log.stat().st_size
     with log.open("a") as f:
+        f.write(START + "\n")
         f.write(line("Workspace is fully ready", "other") + "\n")
         f.write(line("Workspace is unavailable", "pro", error="invalid_auth") + "\n")
     clock = Clock()
@@ -280,10 +292,31 @@ def test_watch_log_reads_only_new_lines_for_the_named_workspaces(tmp_path):
     assert clock.now >= 5
 
 
+def test_watch_log_ignores_the_old_process(tmp_path):
+    log = tmp_path / "server.log"
+    log.write_text(
+        line("Workspace is fully ready", "hw") + "\n"
+        + line("Workspace is unavailable", "pro", error="old tokens") + "\n"
+    )
+    clock = Clock()
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        if clock.now == 2:
+            with log.open("a") as f:
+                f.write(START + "\n" + line("Workspace is fully ready", "pro") + "\n")
+                f.write(line("Workspace is unavailable", "hw", error="new") + "\n")
+
+    status = rt.watch_log(log, 0, ["hw", "pro"], 60, clock=clock, sleep=sleep)
+    assert status == {"hw": ("failed", "new"), "pro": ("ready", "")}
+    assert clock.now == 2
+
+
 def test_watch_log_waits_past_a_retry_and_a_half_written_line(tmp_path):
     log = tmp_path / "server.log"
     ready = line("Workspace is fully ready", "hw")
-    log.write_text(line("Workspace did not start, retrying", "hw") + "\n" + ready[:20])
+    retry = line("Workspace did not start, retrying", "hw")
+    log.write_text(START + "\n" + retry + "\n" + ready[:20])
     clock = Clock()
 
     def sleep(seconds):
@@ -294,6 +327,110 @@ def test_watch_log_waits_past_a_retry_and_a_half_written_line(tmp_path):
 
     assert rt.watch_log(log, 0, ["hw"], 60, clock=clock, sleep=sleep) == {"hw": ("ready", "")}
     assert clock.now == 1
+
+
+def test_log_users_takes_the_last_sign_in(tmp_path):
+    console = (
+        '2026-12-23T10:00:03Z | INFO | a.go:1 | Authenticated to Slack | '
+        '{"app": "slack-mcp-server", "workspace": "pro", "team_id": "T2", "user": "a | b"}'
+    )
+    log = server_log(
+        tmp_path / "server.log",
+        line("Authenticated to Slack", "hw", team_id="T1", user="first"),
+        line("Authenticated to Slack", "hw", team_id="T1", user="braj"),
+        line("Creating HTTP server", None),
+        line("Workspace is unavailable", "hw", error="Authenticated to Slack"),
+        console,
+        line("Authenticated to Slack", None, team_id="T1", user="single"),
+    )
+    assert rt.log_users(log) == {"hw": ("T1", "braj"), "pro": ("T2", "a | b")}
+
+
+# --- backups and the lock ---------------------------------------------------
+
+
+def test_prune_backups_keeps_the_newest(tmp_path):
+    path = write(tmp_path / "workspaces.json", workspaces())
+    stamps = ["20260101-000000", "20260101-000000-2", "20260101-000000-10", "20260102-000000",
+              "20260103-000000", "20260104-000000", "20260105-000000"]
+    for stamp in stamps:
+        path.with_name(f"workspaces.json.bak-{stamp}").write_text("x")
+    other = tmp_path / "other.json.bak-20200101-000000"
+    other.write_text("x")
+    # the one just taken is kept, also when the clock went back
+    newest = path.with_name("workspaces.json.bak-20200101-000000")
+    newest.write_text("x")
+    rt.prune_backups(path, newest)
+    left = sorted(f.name.split(".bak-")[1] for f in tmp_path.glob("workspaces.json.bak-*"))
+    assert left == sorted(["20200101-000000", *stamps[3:]])
+    assert other.exists() and path.exists()
+
+
+def test_file_lock(tmp_path):
+    path = tmp_path / "workspaces.json"
+    first = rt.FileLock(path)
+    with pytest.raises(rt.Fail, match="another save is still running"):
+        rt.FileLock(path, wait=0.2)
+    first.release()
+    first.release()  # twice is fine
+    with rt.FileLock(path, wait=0):
+        pass
+
+
+# --- the restart ------------------------------------------------------------
+
+
+def test_the_restart_runs_apart_and_outlives_the_host(tmp_path, temp_home):
+    """The real child, with a fake launchctl: the only one in PATH, so the real
+    service cannot be touched."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    fake = bin_dir / "launchctl"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'echo "$1" >>"{calls}"\n'
+        'case "$1" in bootout) /bin/sleep 1 ;; print) exit 113 ;; esac\n'
+        "exit 0\n"
+    )
+    fake.chmod(0o755)
+    host = (
+        "import os, sys, time\n"
+        f"sys.path.insert(0, {str(HERE)!r})\n"
+        "import refresh_tokens as rt\n"
+        "child = rt.spawn_restart(True)\n"
+        "print(child.pid, os.getsid(child.pid), os.getsid(0), flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    parent = subprocess.Popen(
+        [sys.executable, "-c", host],
+        env={"HOME": str(temp_home), "PATH": str(bin_dir)},
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        pid, child_session, host_session = map(int, parent.stdout.readline().split())
+        assert child_session == pid != host_session
+        deadline = time.monotonic() + 10
+        while not calls.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert calls.read_text().split() == ["bootout"]
+    finally:
+        os.killpg(parent.pid, signal.SIGKILL)  # the host dies between the two steps
+        parent.wait()
+        parent.stdout.close()
+    deadline = time.monotonic() + 10
+    while "bootstrap" not in calls.read_text() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert calls.read_text().split() == ["bootout", "print", "bootstrap"]
+
+
+@pytest.mark.parametrize("mode, reload", [("reload", True), ("kickstart", False)])
+def test_the_restart_option_runs_the_steps(monkeypatch, mode, reload):
+    seen = []
+    monkeypatch.setattr(rt, "run_restart", lambda r: seen.append(r) or 7)
+    assert rt.main(["--restart-service", mode]) == 7
+    assert seen == [reload]
 
 
 # --- the log report ---------------------------------------------------------
@@ -413,6 +550,7 @@ def test_help_says_that_slack_is_not_called(capsys):
         rt.main(["--help"])
     text = " ".join(capsys.readouterr().out.split())
     assert "server log" in text and "Slack is not called" in text
+    assert "restart-service" not in text
 
 
 def test_unexpected_errors_are_redacted(service_file, monkeypatch, capsys):
