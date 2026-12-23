@@ -384,15 +384,10 @@ Sign in for the server in a separate Chrome profile that has the feature turned 
 1. Start the profile. It works while your normal Chrome is open:
 
    ```sh
-   P="$HOME/.config/slack-mcp/chrome-profile"
-   mkdir -p "$P/NativeMessagingHosts" && chmod 700 "$P"
-   cp "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.slack_mcp.tokens.json" "$P/NativeMessagingHosts/"
-   open -na "Google Chrome" --args --user-data-dir="$P" \
-     --disable-features=DeviceBoundSessions,EnableBoundSessionCredentials \
-     --no-first-run --no-default-browser-check
+   make token-browser
    ```
 
-   Run `make install-token-helper` first, because the `cp` line copies the file it writes. The copy is there in case Chrome looks for the helper in the profile folder.
+   It starts a separate Chrome profile at `~/.config/slack-mcp/chrome-profile` with device-bound sessions off, and copies in the helper file that `make install-token-helper` writes, so run that first. It refuses if that profile is already open without the flag; `make token-browser ARGS=--dry-run` shows what it would do.
 2. In the new window, sign in to each Slack workspace.
 3. Before you save, check that there is no `dbd` cookie (see above). If there is one, quit every window of this profile and start it again with the command.
 4. Load the extension in this profile too (`chrome://extensions`, **Developer mode**, **Load unpacked**, the `extension/` folder), then save as in **Each time the tokens expire**.

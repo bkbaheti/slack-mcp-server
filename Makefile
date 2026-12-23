@@ -66,6 +66,10 @@ check-tokens: ## Show from the server log whether each workspace signed in
 install-token-helper: ## Install the helper for the Chrome token extension (ARGS="--dry-run", "--uninstall")
 	./scripts/install_token_helper.sh $(ARGS)
 
+.PHONY: token-browser
+token-browser: ## Start the Chrome profile the server can use (ARGS="--dry-run", URLs)
+	./scripts/token_browser.sh $(ARGS)
+
 .PHONY: build-all-platforms
 build-all-platforms: clean tidy format ## Build the project for all platforms
 	$(foreach os,$(OSES),$(foreach arch,$(ARCHS), \
