@@ -6,8 +6,8 @@ Run: uv run --with pytest pytest scripts/refresh_tokens_test.py -q
 
 import json
 import os
+import socket
 import stat
-import urllib.parse
 
 import pytest
 
@@ -22,6 +22,9 @@ def temp_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    # Never the real launchd, and nothing on the network.
+    monkeypatch.setattr(rt, "launchctl", lambda *a: pytest.fail("launchctl"))
+    monkeypatch.setattr(socket.socket, "connect", lambda *a: pytest.fail("network"))
     return home
 
 
@@ -193,34 +196,7 @@ def test_broken_settings_are_reported(tmp_path):
         rt.load_settings(path)
 
 
-# --- auth.test --------------------------------------------------------------
-
-
-def test_auth_test_uses_the_domain_then_falls_back():
-    calls = []
-
-    def post(url, token, d):
-        calls.append(url)
-        if "one.slack.com" in url:
-            raise rt.Unreachable("HTTP 500")
-        return {"ok": True}
-
-    assert rt.auth_test("xoxc-1", D_NEW, "one", post=post) == {"ok": True}
-    assert calls == ["https://one.slack.com/api/auth.test", "https://slack.com/api/auth.test"]
-
-
-def test_auth_test_ignores_a_bad_domain():
-    calls = []
-    rt.auth_test("xoxc-1", D_NEW, "evil.com/", post=lambda u, t, d: calls.append(u) or {})
-    assert calls == ["https://slack.com/api/auth.test"]
-
-
-def test_auth_test_rejects_a_missing_cookie_without_calling():
-    def post(*_):
-        raise AssertionError("must not call")
-
-    assert rt.auth_test("xoxc-1", "", post=post)["ok"] is False
-    assert rt.auth_test("xoxc-1", "a\r\nb", post=post)["ok"] is False
+# --- Slack's answers --------------------------------------------------------
 
 
 def test_auth_problem():
@@ -229,43 +205,6 @@ def test_auth_problem():
     assert rt.auth_problem({"ok": False, "error": "invalid_auth"}, "T1") == "invalid_auth"
     assert "another team" in rt.auth_problem({"ok": True, "team_id": "T2"}, "T1")
     assert rt.auth_problem({"ok": "true"}, None) == "not ok"
-
-
-def test_http_post_sends_the_cookie_as_stored_and_hides_errors(monkeypatch):
-    seen = {}
-
-    class Opener:
-        def open(self, request, timeout):
-            seen["cookie"] = request.get_header("Cookie")
-            seen["body"] = urllib.parse.parse_qs(request.data.decode())
-            seen["url"] = request.full_url
-            raise ValueError(f"Invalid header value {D_NEW} xoxc-1")
-
-    monkeypatch.setattr(rt.urllib.request, "build_opener", lambda *a: Opener())
-    with pytest.raises(rt.Unreachable) as error:
-        rt.http_post("https://slack.com/api/auth.test", "xoxc-1", D_NEW)
-    assert seen["cookie"] == f"d={D_NEW}"
-    assert seen["body"] == {"token": ["xoxc-1"]}
-    assert "xox" not in seen["url"] and "xox" not in str(error.value)
-    assert error.value.__suppress_context__
-
-
-def test_check(capsys):
-    data = workspaces()
-    settings = {"workspaces": {"hw": {"team_id": "T1", "domain": "one"}}}
-
-    def validate(token, d, domain):
-        if token == "xoxc-old-hw":
-            return {"ok": True, "team_id": "T1", "team": "One", "user": "me"}
-        return {"ok": False, "error": "invalid_auth"}
-
-    assert rt.check(data, ["hw"], settings, validate=validate) == 0
-    assert rt.check(data, ["hw", "pro", "bot"], settings, validate=validate) == 1
-    out = capsys.readouterr().out
-    assert "hw: valid (team One, user me)" in out
-    assert "pro: invalid (invalid_auth)" in out
-    assert "bot: no browser token" in out
-    assert "xox" not in out
 
 
 # --- log watching -----------------------------------------------------------
@@ -290,6 +229,7 @@ def test_parse_log_line():
         '{"app": "slack-mcp-server", "workspace": "hw"}'
     )
     assert rt.parse_log_line(console) == ("hw", "ready", "")
+    assert rt.parse_log_line(line("Authenticated to Slack", "hw")) == ("hw", "authenticated", "")
     assert rt.parse_log_line(line("Something else", "hw")) is None
     assert rt.parse_log_line("{broken") is None
 
@@ -334,6 +274,83 @@ def test_watch_log_waits_past_a_retry_and_a_half_written_line(tmp_path):
     assert clock.now == 1
 
 
+# --- the log report ---------------------------------------------------------
+
+
+def at(second, message, name=None, **extra):
+    record = {"level": "info", "timestamp": f"2026-12-23T10:00:{second:02d}Z",
+              "message": message, **extra}
+    if name:
+        record["workspace"] = name
+    return json.dumps(record)
+
+
+def server_log(path, *lines):
+    path.write_text("".join(f"{x}\n" for x in lines))
+    return path
+
+
+def test_log_states_reads_only_the_last_start(tmp_path):
+    log = server_log(
+        tmp_path / "server.log",
+        at(1, "Creating HTTP server"),
+        at(2, "Workspace is fully ready", "old"),
+        at(2, "Workspace is fully ready", "pro"),
+        # This line of the new start comes before its marker, at the same time.
+        at(5, "Workspace is unavailable and will not be retried", "cfg", error="bad config"),
+        at(5, "Creating HTTP server"),
+        at(6, "Authenticated to Slack", "hw", team="One"),
+        at(7, "Workspace did not start, retrying in the background", "pro", error="timeout"),
+        at(8, "Workspace is fully ready", "hw"),
+        "not a log line",
+        "{broken",
+    )
+    assert rt.log_states(log) == {
+        "cfg": ("failed", "bad config"),
+        "hw": ("ready", ""),
+        "pro": ("retrying", "timeout"),
+    }
+
+
+def test_log_states_reads_the_console_format(tmp_path):
+    def console(second, message, fields='{"app": "slack-mcp-server", "workspace": "hw"}'):
+        return f"2026-12-23T10:00:{second:02d}Z | INFO | a.go:1 | {message} | {fields}"
+
+    log = server_log(
+        tmp_path / "server.log",
+        console(1, "Workspace is fully ready"),
+        console(2, "Creating HTTP server", '{"app": "slack-mcp-server"}'),
+        console(3, "Authenticated to Slack"),
+    )
+    assert rt.log_states(log) == {"hw": ("authenticated", "")}
+
+
+def test_check(tmp_path, capsys):
+    log = server_log(
+        tmp_path / "server.log",
+        at(1, "Creating HTTP server"),
+        at(2, "Workspace is fully ready", "hw"),
+        at(2, "Authenticated to Slack", "new"),
+        at(3, "Workspace is unavailable", "pro", error="invalid_auth xoxc-123-abc"),
+        at(3, "Workspace did not start, retrying", "slow", error="timeout"),
+    )
+    assert rt.check(["hw", "new"], log) == 0
+    for name in ("pro", "slow", "silent"):
+        assert rt.check(["hw", name], log) == 1
+    out = capsys.readouterr().out
+    assert "hw: signed in and ready" in out
+    assert "new: signed in, not reported ready yet" in out
+    assert "pro: unavailable (invalid_auth <redacted>)" in out
+    assert "slow: did not start, the server is retrying (timeout)" in out
+    assert "silent: nothing in the log since the server last started" in out
+    assert "xox" not in out
+
+
+def test_check_without_a_log(tmp_path):
+    with pytest.raises(rt.Fail, match="cannot read the server log"):
+        rt.check(["hw"], tmp_path / "none.log")
+
+
 # --- the whole command ------------------------------------------------------
 
 
@@ -341,7 +358,7 @@ def test_watch_log_waits_past_a_retry_and_a_half_written_line(tmp_path):
 def service_file(tmp_path, monkeypatch):
     path = write(tmp_path / "workspaces.json", workspaces())
     monkeypatch.setattr(rt, "service_workspaces_file", lambda: path)
-    monkeypatch.setattr(rt, "restart_service", lambda names: pytest.fail("restart"))
+    monkeypatch.setattr(rt, "restart_service", lambda *a, **k: pytest.fail("restart"))
     return path
 
 
@@ -353,19 +370,27 @@ def test_without_check_it_only_points_to_the_extension(service_file, monkeypatch
     assert service_file.read_bytes() == before
 
 
-def test_check_command_only_reads(service_file, monkeypatch, capsys):
+def test_check_command_reads_the_server_log_only(service_file, capsys):
     before = service_file.read_bytes()
-    seen = []
-
-    def validate(data, targets, settings):
-        seen.extend(targets)
-        return 0
-
-    monkeypatch.setattr(rt, "check", validate)
+    rt.default_log_path().parent.mkdir(parents=True)
+    server_log(
+        rt.default_log_path(),
+        at(1, "Creating HTTP server"),
+        at(2, "Workspace is fully ready", "hw"),
+    )
     assert rt.main(["--check", "--only", "hw"]) == 0
-    assert rt.main(["--check", "--file", str(service_file)]) == 0
-    assert seen == ["hw", "hw", "pro"]
+    assert rt.main(["--check", "--file", str(service_file)]) == 1  # nothing about pro
+    out = capsys.readouterr().out
+    assert "hw: signed in and ready" in out and "pro: nothing in the log" in out
+    assert "bot" not in out
     assert service_file.read_bytes() == before
+
+
+def test_help_says_that_slack_is_not_called(capsys):
+    with pytest.raises(SystemExit):
+        rt.main(["--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "server log" in text and "Slack is not called" in text
 
 
 def test_unexpected_errors_are_redacted(service_file, monkeypatch, capsys):

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Chrome native messaging host for the "Slack MCP tokens" extension.
 
-The extension sends the d cookie and the signed-in teams; this host checks the
-tokens with auth.test, saves them in the workspaces file and restarts the local
-service. Chrome starts it through the wrapper that
-scripts/install_token_helper.sh writes, one request per launch.
+The extension sends the d cookie, the browser's user agent and the signed-in
+teams, each with the result of an auth.test that the extension made inside the
+browser. This host never calls Slack: it saves the tokens that passed, gives the
+local service the same user agent and restarts it. Chrome starts it through the
+wrapper that scripts/install_token_helper.sh writes, one request per launch.
 
 stdout carries only protocol frames (4-byte little-endian length, then UTF-8
 JSON). No token or cookie value goes into a response or into the log.
@@ -25,15 +26,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import refresh_tokens as rt  # noqa: E402
 
-VERSION = 1
+VERSION = 2  # of the request; an older extension sends none
 MAX_MESSAGE = 1 << 20
 MAX_TEAMS = 50
 MAX_D = 4096
 MAX_TOKEN = 1024
 MAX_NAME = 200
 MAX_DOMAIN = 100
+MAX_USER_AGENT = 512
 
-TEAM_KEYS = {"id", "name", "domain", "token"}
+REQUEST_KEYS = {"type", "version", "d", "user_agent", "teams"}
+TEAM_KEYS = {"id", "name", "domain", "token", "check"}
+# The text fields of a team's check, with their longest length; and "ok".
+CHECK_TEXT = {"team_id": 32, "team": MAX_NAME, "user": MAX_NAME, "error": 200}
+CHECK_KEYS = {"ok", *CHECK_TEXT}
+RELOAD_EXTENSION = (
+    "the extension is out of date: reload it in chrome://extensions, "
+    "then press the button again"
+)
 
 
 class BadRequest(Exception):
@@ -122,43 +132,69 @@ def _matches(value: object, pattern: str, limit: int) -> bool:
     return isinstance(value, str) and len(value) <= limit and bool(re.fullmatch(pattern, value))
 
 
-def parse_request(message: object) -> tuple[str, str, list[dict]]:
-    """(type, d, teams) of a well-formed request; anything else is refused."""
+def _valid_check(check: object) -> bool:
+    return (
+        isinstance(check, dict)
+        and set(check) == CHECK_KEYS
+        and isinstance(check["ok"], bool)
+        and all(
+            isinstance(check[key], str) and len(check[key]) <= limit
+            for key, limit in CHECK_TEXT.items()
+        )
+    )
+
+
+def parse_request(message: object) -> tuple[str, str, str, list[dict]]:
+    """(type, d, user agent, teams) of a well-formed request; else refused."""
     if not isinstance(message, dict):
         raise BadRequest("the request is not an object")
     kind = message.get("type")
     if kind == "ping" and set(message) == {"type"}:
-        return "ping", "", []
-    if kind != "tokens" or set(message) != {"type", "d", "teams"}:
+        return "ping", "", "", []
+    if kind != "tokens":
         raise BadRequest("unknown request")
-    d, teams = message["d"], message["teams"]
+    version = message.get("version")
+    if type(version) is not int or version != VERSION:
+        raise BadRequest(RELOAD_EXTENSION)
+    if set(message) != REQUEST_KEYS:
+        raise BadRequest("unknown request")
+    d, teams, user_agent = message["d"], message["teams"], message["user_agent"]
     # Printable ASCII without space or ";": it goes into a Cookie header.
     if not _matches(d, r"[!-:<-~]+", MAX_D):
         raise BadRequest("the d cookie is missing or malformed")
+    # It goes into the service's plist and into a request header.
+    if not (
+        _matches(user_agent, r"[ -~]+", MAX_USER_AGENT)
+        and "Mozilla/5.0" in user_agent
+        and user_agent == user_agent.strip()
+    ):
+        raise BadRequest("the user agent is missing or malformed")
     if not isinstance(teams, list) or len(teams) > MAX_TEAMS:
         raise BadRequest(f"teams must be a list of at most {MAX_TEAMS}")
     seen: set[str] = set()
     for team in teams:
         if not isinstance(team, dict) or set(team) != TEAM_KEYS:
-            raise BadRequest("a team must have exactly id, name, domain and token")
+            raise BadRequest("a team must have exactly id, name, domain, token and check")
         if not _matches(team["id"], r"[TE][A-Z0-9]+", 32) or team["id"] in seen:
             raise BadRequest("a team id is malformed or repeated")
         if not isinstance(team["name"], str) or len(team["name"]) > MAX_NAME:
             raise BadRequest("a team name is malformed")
         domain = team["domain"]
-        # "" means unknown: auth.test then goes to slack.com only.
+        # "" means unknown.
         if domain != "" and not (rt.valid_domain(domain) and len(domain) <= MAX_DOMAIN):
             raise BadRequest("a team domain is malformed")
         if not _matches(team["token"], r"xoxc-[A-Za-z0-9-]+", MAX_TOKEN):
             raise BadRequest("a team token is malformed")
+        if not _valid_check(team["check"]):
+            raise BadRequest("a team check is malformed")
         seen.add(team["id"])
-    return "tokens", d, teams
+    return "tokens", d, user_agent, teams
 
 
 # --- the refresh ------------------------------------------------------------
 
 
-def refresh(d: str, teams: list[dict], scrub: Scrubber, validate) -> dict:
+def refresh(d: str, user_agent: str, teams: list[dict], scrub: Scrubber) -> dict:
     path = rt.service_workspaces_file()
     data = rt.load_workspaces(path)
     for entry in data["workspaces"]:
@@ -200,27 +236,28 @@ def refresh(d: str, teams: list[dict], scrub: Scrubber, validate) -> dict:
         if team is None:
             result(name, known.get("domain") or team_id, "not_signed_in")
             continue
-        fallback = known.get("domain")
-        domain = team["domain"] or (fallback if rt.valid_domain(fallback) else "")
-        try:
-            answer = validate(team["token"], d, domain)
-        except rt.Unreachable as e:
-            result(name, team["name"], "invalid", f"could not reach Slack to check the token ({e})")
-            continue
-        problem = rt.auth_problem(answer, team_id)
+        check = team["check"]
+        # Scrubbed before auth_problem shortens them.
+        problem = rt.auth_problem(
+            {**check, "team_id": scrub(check["team_id"]), "error": scrub(check["error"])},
+            team_id,
+        )
         if problem:
-            result(name, team["name"], "invalid", f"Slack did not accept the token: {problem}")
+            result(name, team["name"], "invalid", f"the check in Chrome failed: {problem}")
             continue
         updates[name] = (team["token"], d)
         if team["domain"]:
             domains[name] = team["domain"]
-        result(name, answer.get("team") or team["name"], "updated")
+        result(name, check["team"] or team["name"], "updated")
 
+    user_agent_updated = False
     if updates:
-        save_and_restart(path, settings_path, settings, updates, domains, results, scrub)
+        save_tokens(path, settings_path, settings, updates, domains, scrub)
+        user_agent_updated = restart(user_agent, list(updates), results, scrub)
 
     return {
         "ok": True,
+        "user_agent_updated": user_agent_updated,
         "results": list(results.values()),
         "unused_teams": [
             {"name": scrub(t["name"], 80), "domain": scrub(t["domain"], MAX_DOMAIN)}
@@ -230,8 +267,8 @@ def refresh(d: str, teams: list[dict], scrub: Scrubber, validate) -> dict:
     }
 
 
-def save_and_restart(path, settings_path, settings, updates, domains, results, scrub) -> None:
-    """Write the validated tokens, restart the service and record the outcome."""
+def save_tokens(path, settings_path, settings, updates, domains, scrub) -> None:
+    """Write the accepted tokens and the domains they came with."""
     backup = rt.save_tokens(path, updates)
     log(scrub, f"saved {', '.join(updates)} to {path}, old file at {backup}")
 
@@ -246,19 +283,32 @@ def save_and_restart(path, settings_path, settings, updates, domains, results, s
         except (OSError, rt.Fail) as e:  # the tokens are saved; go on
             log(scrub, f"could not update {settings_path}: {scrub(e)}")
 
+
+def restart(user_agent: str, names: list[str], results, scrub) -> bool:
+    """Give the service the browser's user agent, restart it and record the
+    outcome. True when the user agent was changed."""
+
     def set_all(status: str, detail: object) -> None:
-        for name in updates:
+        for name in names:
             results[name].update(status=status, detail=scrub(detail))
 
     if not rt.plist_path().is_file():
         set_all("updated", "the service is not installed, so nothing was restarted")
-        return
+        return False
     try:
-        status, log_file = rt.restart_service(list(updates))
+        changed, ua_changed = rt.sync_user_agent(user_agent)
+    except Exception as e:
+        # Starting with another user agent could end the browser's session.
+        set_all("failed_to_start", f"not restarted, the user agent could not be set: {e}")
+        return False
+    if ua_changed:
+        log(scrub, "the service's user agent now matches Chrome")
+    try:
+        status, log_file = rt.restart_service(names, reload=changed)
     except Exception as e:
         set_all("failed_to_start", e)
-        return
-    for name in updates:
+        return ua_changed
+    for name in names:
         kind, error = status.get(name, ("", ""))
         if kind == "ready":
             results[name].update(status="updated_and_working")
@@ -273,30 +323,31 @@ def save_and_restart(path, settings_path, settings, updates, domains, results, s
                 f"the server did not say it is ready within {rt.RESTART_WAIT_SECONDS} s, "
                 f"see {log_file}"
             )
+    return ua_changed
 
 
-def handle(message: object, scrub: Scrubber, validate=None) -> dict:
-    kind, d, teams = parse_request(message)
+def handle(message: object, scrub: Scrubber) -> dict:
+    kind, d, user_agent, teams = parse_request(message)
     if kind == "ping":
         return {"ok": True, "version": VERSION}
     scrub.add(d)
     for team in teams:
         scrub.add(team["token"])
     log(scrub, f"tokens request with {len(teams)} team(s)")
-    response = refresh(d, teams, scrub, validate or rt.auth_test)
+    response = refresh(d, user_agent, teams, scrub)
     for r in response["results"]:
         log(scrub, f"{r['workspace']}: {r['status']} {r['detail']}".rstrip())
     return response
 
 
-def serve(stdin, stdout, validate=None) -> int:
+def serve(stdin, stdout) -> int:
     """Answer one request."""
     scrub = Scrubber()
     try:
         message = read_message(stdin)
         if message is None:
             return 0
-        response = handle(message, scrub, validate)
+        response = handle(message, scrub)
     except Exception as e:  # no traceback: it could quote a secret
         expected = isinstance(e, (BadRequest, rt.Fail))
         error = scrub(e if expected else f"{type(e).__name__}: {e}")

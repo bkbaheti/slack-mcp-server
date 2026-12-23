@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Slack browser tokens in the workspaces file: read, test, save, restart.
+"""Slack browser tokens in the workspaces file: read, save, restart, report.
 
-To get fresh tokens, use the Chrome extension in extension/; it sends them to
-scripts/token_host.py, which uses this module. Run as a command, this file
-only tests the tokens you have (--check).
+To get fresh tokens, use the Chrome extension in extension/; it checks them in
+the browser and sends them to scripts/token_host.py, which uses this module.
+Run as a command, this file only reports from the server log whether each
+workspace signed in (--check). Nothing here calls Slack: a browser token used
+from a client that does not look like the browser can end the session.
 
 Needs only the Python standard library (3.10 or later).
 
@@ -17,23 +19,19 @@ import argparse
 import copy
 import json
 import os
+import plistlib
 import re
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 
 LABEL = "local.slack-mcp"
 COOKIE_DOMAIN = ".slack.com"
-# The same default the server sends (pkg/transport).
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-)
+PLISTBUDDY = "/usr/libexec/PlistBuddy"
 
 RESTART_WAIT_SECONDS = 60
 
@@ -56,10 +54,6 @@ def default_log_path() -> Path:
 
 class Fail(Exception):
     """An error to show to the user as it is."""
-
-
-class Unreachable(Exception):
-    """Slack gave no usable answer, so the token was not judged."""
 
 
 # --- secrets ----------------------------------------------------------------
@@ -205,7 +199,7 @@ def save_settings(path: Path, settings: dict) -> None:
     write_json_private(Path(path), settings)
 
 
-# --- Slack ------------------------------------------------------------------
+# --- Slack's answers --------------------------------------------------------
 
 
 def valid_domain(domain: object) -> bool:
@@ -242,46 +236,6 @@ def parse_local_config(raw: str | None) -> dict[str, dict]:
     return out
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # A followed redirect would carry the cookie to another address.
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def http_post(url: str, token: str, d: str) -> dict:
-    request = urllib.request.Request(
-        url,
-        data=urllib.parse.urlencode({"token": token}).encode(),
-        headers={"Cookie": f"d={d}", "User-Agent": USER_AGENT},
-        method="POST",
-    )
-    try:
-        with urllib.request.build_opener(_NoRedirect).open(request, timeout=20) as response:
-            answer = json.loads(response.read())
-    except Exception as e:  # the exception text can hold header values
-        code = getattr(e, "code", None)
-        reason = f"HTTP {code}" if isinstance(code, int) else type(e).__name__
-        raise Unreachable(reason) from None
-    if not isinstance(answer, dict):
-        raise Unreachable("unexpected answer")
-    return answer
-
-
-def auth_test(token: str, d: str, domain: str = "", post=http_post) -> dict:
-    """Slack's auth.test answer. Raises Unreachable when there is none."""
-    if not token or not d or any(c in d for c in "; \t\r\n"):
-        return {"ok": False, "error": "token or cookie is missing or malformed"}
-    urls = ["https://slack.com/api/auth.test"]
-    if valid_domain(domain):
-        urls.insert(0, f"https://{domain}.slack.com/api/auth.test")
-    for url in urls[:-1]:
-        try:
-            return post(url, token, d)
-        except Unreachable:
-            pass
-    return post(urls[-1], token, d)
-
-
 def auth_problem(answer: dict, team_id: str | None) -> str:
     """Why the answer does not prove the token; "" when it does."""
     if answer.get("ok") is not True:
@@ -289,10 +243,6 @@ def auth_problem(answer: dict, team_id: str | None) -> str:
     if team_id and answer.get("team_id") != team_id:
         return f"the token belongs to another team ({clean(answer.get('team_id'), 30)})"
     return ""
-
-
-def describe(answer: dict) -> str:
-    return f"team {clean(answer.get('team'), 80)}, user {clean(answer.get('user'), 80)}"
 
 
 # --- service ----------------------------------------------------------------
@@ -315,11 +265,52 @@ def service_workspaces_file() -> Path:
     return Path(value) if value else config_dir() / "workspaces.json"
 
 
-def parse_log_line(line: str) -> tuple[str, str, str] | None:
-    """(workspace, state, error) for a server line about starting a workspace.
+def set_plist_env(values: dict[str, str]) -> None:
+    """Set EnvironmentVariables entries of the plist: all of them, or none."""
+    path = Path(os.path.realpath(plist_path()))
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(path.read_bytes())
+        for key, value in values.items():
+            # PlistBuddy reads quotes and backslashes as its own syntax.
+            escaped = re.sub(r"""([\\"'])""", r"\\\1", value)
+            entry = f":EnvironmentVariables:{key}"
+            for command in (f"Set {entry} {escaped}", f"Add {entry} string {escaped}"):
+                result = subprocess.run([PLISTBUDDY, "-c", command, tmp], capture_output=True)
+                if result.returncode == 0:
+                    break
+        written = plistlib.loads(Path(tmp).read_bytes()).get("EnvironmentVariables", {})
+        if any(written.get(key) != value for key, value in values.items()):
+            raise Fail(f"could not write {', '.join(values)} to {path}")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
-    state is "ready", "failed" (final) or "retrying".
+
+def sync_user_agent(user_agent: str) -> tuple[bool, bool]:
+    """Make the service send this user agent, with the browser's TLS handshake.
+
+    Returns (the plist changed, the user agent changed).
     """
+    wanted = {"SLACK_MCP_USER_AGENT": user_agent}
+    # The server refuses to start with both a proxy and custom TLS.
+    if not plist_value("EnvironmentVariables.SLACK_MCP_PROXY"):
+        wanted["SLACK_MCP_CUSTOM_TLS"] = "1"
+    changes = {
+        key: value
+        for key, value in wanted.items()
+        if plist_value(f"EnvironmentVariables.{key}") != value
+    }
+    if changes:
+        set_plist_env(changes)
+    return bool(changes), "SLACK_MCP_USER_AGENT" in changes
+
+
+def log_record(line: str) -> tuple[str, str, object, str] | None:
+    """(time, message, workspace, error) of a server log line."""
     line = line.strip()
     if line.startswith("{"):  # JSON format, what the service writes
         try:
@@ -327,18 +318,37 @@ def parse_log_line(line: str) -> tuple[str, str, str] | None:
         except ValueError:
             return None
         message = str(record.get("message") or record.get("msg") or "")
-        name, error = record.get("workspace"), record.get("error", "")
-    else:  # console format: fields are separated by " | "
-        parts = line.split(" | ")
-        message = next((p for p in parts if p.startswith(("Workspace ", "Cache "))), "")
-        match = re.search(r'"workspace":\s*"([^"]*)"', line)
-        name = match.group(1) if match else None
-        match = re.search(r'"error":\s*"((?:[^"\\]|\\.)*)"', line)
-        error = match.group(1) if match else ""
+        return (
+            str(record.get("timestamp") or ""),
+            message,
+            record.get("workspace"),
+            record.get("error", ""),
+        )
+    # console format: fields are separated by " | "
+    parts = line.split(" | ")
+    known = ("Workspace ", "Cache ", "Authenticated to Slack", "Creating HTTP server")
+    message = next((p for p in parts if p.startswith(known)), "")
+    match = re.search(r'"workspace":\s*"([^"]*)"', line)
+    name = match.group(1) if match else None
+    match = re.search(r'"error":\s*"((?:[^"\\]|\\.)*)"', line)
+    return parts[0], message, name, match.group(1) if match else ""
+
+
+def parse_log_line(line: str) -> tuple[str, str, str] | None:
+    """(workspace, state, error) for a server line about starting a workspace.
+
+    state is "authenticated", "ready", "failed" (final) or "retrying".
+    """
+    record = log_record(line)
+    if record is None:
+        return None
+    _, message, name, error = record
     if not isinstance(name, str):
         return None
     if message == "Workspace is fully ready":
         state = "ready"
+    elif message == "Authenticated to Slack":
+        state = "authenticated"
     elif message.startswith(("Workspace is unavailable", "Cache warm-up failed and will not")):
         state = "failed"
     elif message.startswith(("Workspace did not start", "Cache warm-up failed, retrying")):
@@ -346,6 +356,27 @@ def parse_log_line(line: str) -> tuple[str, str, str] | None:
     else:
         return None
     return name, state, clean(error, 200)
+
+
+def log_states(path: Path) -> dict[str, tuple[str, str]]:
+    """The last state of each workspace since the server last started."""
+    states: dict[str, tuple[str, str, str]] = {}  # name: (time, state, error)
+    with open(path, "rb") as f:
+        for raw in f:
+            line = raw.decode("utf-8", "replace")
+            record = log_record(line)
+            if record is None:
+                continue
+            when = record[0]
+            if record[1] == "Creating HTTP server":
+                # The workspaces start alongside the HTTP server, so a line of
+                # this start can come first, with the same time.
+                states = {n: s for n, s in states.items() if when and s[0] == when}
+                continue
+            parsed = parse_log_line(line)
+            if parsed:
+                states[parsed[0]] = (when, *parsed[1:])
+    return {name: state[1:] for name, state in states.items()}
 
 
 def watch_log(
@@ -384,15 +415,43 @@ def watch_log(
         sleep(1)
 
 
-def restart_service(names: list[str]) -> tuple[dict[str, tuple[str, str]], Path]:
-    log = Path(plist_value("StandardOutPath") or default_log_path())
+def service_log_path() -> Path:
+    return Path(plist_value("StandardOutPath") or default_log_path())
+
+
+def launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+
+
+def reload_service(sleep=time.sleep) -> subprocess.CompletedProcess:
+    """Unload and load the service, so that it reads a changed plist."""
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{LABEL}"
+    launchctl("bootout", target)  # it fails when not loaded, which is fine
+    # bootout can return before launchd has dropped the job, and an immediate
+    # bootstrap then fails (see scripts/install-local.sh).
+    for _ in range(100):
+        if launchctl("print", target).returncode != 0:
+            break
+        sleep(0.1)
+    result = launchctl("bootstrap", domain, str(plist_path()))
+    if result.returncode != 0:
+        sleep(2)
+        result = launchctl("bootstrap", domain, str(plist_path()))
+    return result
+
+
+def restart_service(
+    names: list[str], reload: bool = False, sleep=time.sleep
+) -> tuple[dict[str, tuple[str, str]], Path]:
+    """Restart the service (reload: its plist changed) and wait for names."""
+    log = service_log_path()
     offset = log.stat().st_size if log.exists() else 0
     print(f"\nRestarting {LABEL} and waiting for it...")
-    result = subprocess.run(
-        ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{LABEL}"],
-        capture_output=True,
-        text=True,
-    )
+    if reload:
+        result = reload_service(sleep)
+    else:
+        result = launchctl("kickstart", "-k", f"gui/{os.getuid()}/{LABEL}")
     if result.returncode != 0:
         raise Fail(
             f"the new tokens are saved, but the restart failed ({clean(result.stderr.strip())}). "
@@ -404,36 +463,34 @@ def restart_service(names: list[str]) -> tuple[dict[str, tuple[str, str]], Path]
 # --- commands ---------------------------------------------------------------
 
 
-def check(data: dict, targets: list[str], settings: dict, validate=auth_test, out=print) -> int:
+def check(targets: list[str], log: Path, out=print) -> int:
+    """Report from the server log what happened to each workspace."""
+    try:
+        states = log_states(log)
+    except OSError as e:
+        raise Fail(f"cannot read the server log {log}: {clean(e)}") from None
     failed = False
-    entries = {w["name"]: w for w in data["workspaces"]}
     for name in targets:
-        entry = entries[name]
-        known = settings["workspaces"].get(name, {})
-        if not entry.get("xoxc_token"):
-            out(f"{name}: no browser token in the file, not checked")
-            continue
-        try:
-            answer = validate(
-                entry["xoxc_token"], entry.get("xoxd_token", ""), known.get("domain", "")
-            )
-        except Unreachable as e:
-            out(f"{name}: could not check, no answer from Slack ({clean(e, 60)})")
-            failed = True
-            continue
-        problem = auth_problem(answer, known.get("team_id"))
-        if problem:
-            out(f"{name}: invalid ({problem})")
-            failed = True
+        state, error = states.get(name, ("", ""))
+        if state == "ready":
+            out(f"{name}: signed in and ready")
+        elif state == "authenticated":
+            out(f"{name}: signed in, not reported ready yet")
         else:
-            out(f"{name}: valid ({describe(answer)})")
+            failed = True
+            if state == "failed":
+                out(f"{name}: unavailable ({error})")
+            elif state == "retrying":
+                out(f"{name}: did not start, the server is retrying ({error})")
+            else:
+                out(f"{name}: nothing in the log since the server last started")
     return 1 if failed else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="refresh_tokens.py",
-        description="Test the Slack browser tokens in the workspaces file.",
+        description="Report from the server log whether each workspace signed in to Slack.",
         epilog="To get fresh tokens, use the Chrome extension (make install-token-helper).",
     )
     parser.add_argument("--file", help="workspaces file (default: the one the service uses)")
@@ -443,7 +500,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="only this workspace; repeat for several (default: all with an xoxc_token)",
     )
-    parser.add_argument("--check", action="store_true", help="test the tokens in the file")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="read the server log since its last start; Slack is not called, "
+        "so a sign-in that ended later is not seen",
+    )
     return parser
 
 
@@ -451,7 +513,7 @@ POINTER = """To get fresh Slack tokens, use the Chrome extension:
   1. Once: run make install-token-helper and load the extension/ folder in Chrome.
   2. Sign in to Slack at app.slack.com in Chrome.
   3. Click the "Slack MCP tokens" icon and press the button.
-To test the tokens you have now: make check-tokens"""
+To see whether the server signed in at its last start: make check-tokens"""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -464,8 +526,7 @@ def main(argv: list[str] | None = None) -> int:
         path = Path(args.file).expanduser() if args.file else service_workspaces_file()
         data = load_workspaces(path)
         targets = select_targets(data, args.only)
-        settings = load_settings(config_dir() / "token-refresh.json")
-        return check(data, targets, settings)
+        return check(targets, service_log_path())
     except KeyboardInterrupt:
         print("\nStopped.", file=sys.stderr)
         return 130

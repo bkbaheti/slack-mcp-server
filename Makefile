@@ -59,7 +59,7 @@ refresh-tokens: ## Say how to get fresh Slack browser tokens (ARGS="--check", "-
 	python3 scripts/refresh_tokens.py $(ARGS)
 
 .PHONY: check-tokens
-check-tokens: ## Test the Slack tokens in the workspaces file
+check-tokens: ## Show from the server log whether each workspace signed in
 	python3 scripts/refresh_tokens.py --check $(ARGS)
 
 .PHONY: install-token-helper

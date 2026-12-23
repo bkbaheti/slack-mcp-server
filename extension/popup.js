@@ -28,6 +28,18 @@ function resultLine(r) {
   }
 }
 
+// What Slack said when the extension asked it from inside the Slack page.
+function checkLines(checks) {
+  if (!checks || !checks.length) return [];
+  return [
+    "Checked in Chrome:",
+    ...checks.map((c) => c.ok
+      ? "\u2713 " + c.name + (c.user ? ", signed in as " + c.user : ", signed in")
+      : "\u2717 " + c.name + " (" + (c.error || "not ok") + ")"),
+    "Server:",
+  ];
+}
+
 function replyLines(reply) {
   if (!reply || !reply.ok) {
     return [
@@ -53,7 +65,10 @@ button.addEventListener("click", async () => {
   show(["Working. This can take a minute. It keeps going if you close this window."]);
   try {
     const answer = await chrome.runtime.sendMessage({ type: "send" });
-    show(answer.error ? [answer.error] : replyLines(answer.reply));
+    show([
+      ...checkLines(answer.checks),
+      ...(answer.error ? [answer.error] : replyLines(answer.reply)),
+    ]);
   } catch (e) {
     show(["The extension failed: " + e.message]);
   } finally {

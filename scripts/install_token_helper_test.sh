@@ -63,7 +63,7 @@ r = subprocess.run([sys.argv[1], "chrome-extension://x/"], input=struct.pack("<I
                    capture_output=True, env={"HOME": sys.argv[2], "PATH": "/usr/bin:/bin"}, timeout=30)
 assert r.returncode == 0, r.stderr
 assert struct.unpack("<I", r.stdout[:4])[0] == len(r.stdout) - 4
-assert json.loads(r.stdout[4:]) == {"ok": True, "version": 1}
+assert json.loads(r.stdout[4:]) == {"ok": True, "version": 2}
 ' "$1" "$HOME"
 }
 ping "$wrapper" || fail "ping"
