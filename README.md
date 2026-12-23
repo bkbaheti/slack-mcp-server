@@ -375,6 +375,88 @@ One workspace failing does not stop the others, and the HTTP and SSE servers nev
 
 In multi-workspace mode the resources are registered once per configured workspace, using the configured name in the URI: `slack://hw/channels`, `slack://hw/users`, `slack://pro/channels`, `slack://pro/users`. In single-workspace mode the URI uses the Slack subdomain, as before.
 
+## When the browser tokens expire
+
+When the browser session ends, a workspace fails with `invalid_auth`. If you run the local macOS service (`make install-local`), you can send fresh tokens to it from your own Chrome. The same popup adds a Slack workspace to the server, or points a workspace name to another Slack workspace.
+
+**Set up once**
+
+1. In this repository, run `make install-token-helper`. It needs python3 3.10 or later.
+2. In Chrome, open `chrome://extensions` and turn on **Developer mode** (top right).
+3. Click **Load unpacked** and select the `extension/` folder of this repository.
+
+The helper runs from this checkout. If you move the folder, run `make install-token-helper` again. To remove it, run `make install-token-helper ARGS=--uninstall` and remove the extension in Chrome. After you update this repository, run `make install-token-helper` again and reload the extension in `chrome://extensions`. The helper refuses a request from another version.
+
+**Each time the tokens expire**
+
+1. In Chrome, sign in to each Slack workspace at [app.slack.com](https://app.slack.com). If your Chrome binds Slack sign-ins to your Mac, use the separate profile in **Sign in for the server in a separate Chrome profile** below.
+2. Click the **Slack MCP tokens** icon and wait until it has checked your sign-ins.
+3. Leave the workspaces you want ticked and press **Save and restart**. It can take a minute, and it goes on if you close the popup. Open the popup again within a minute to see the result.
+
+### Sign in for the server in a separate Chrome profile
+
+Recent Chrome versions bind a Slack sign-in to your Mac. This is Chrome's Device Bound Session Credentials. Slack then sets a short-lived cookie, `dbd`, that only that Chrome can renew, with a key in the Mac's secure hardware. The server cannot renew it. Slack refuses the server's requests with `403 Forbidden`, and after about 30 seconds it ends the session: Slack signs you out in Chrome too. `SLACK_MCP_USER_AGENT` and `SLACK_MCP_CUSTOM_TLS` do not change this.
+
+To see if your sign-in is bound, open Slack in Chrome, open DevTools, and look under **Application > Cookies** for a cookie named `dbd` on `.slack.com`. If it is there, the server cannot use that sign-in.
+
+Sign in for the server in a separate Chrome profile that has the feature turned off. Your normal Chrome keeps it on.
+
+1. Start the profile. It works while your normal Chrome is open:
+
+   ```sh
+   make token-browser
+   ```
+
+   It starts a separate Chrome profile at `~/.config/slack-mcp/chrome-profile` with device-bound sessions off, and copies in the helper file that `make install-token-helper` writes, so run that first. It refuses if that profile is already open without the flag; `make token-browser ARGS=--dry-run` shows what it would do.
+2. In the new window, sign in to each Slack workspace.
+3. Before you save, check that there is no `dbd` cookie (see above). If there is one, quit every window of this profile and start it again with the command.
+4. Load the extension in this profile too (`chrome://extensions`, **Developer mode**, **Load unpacked**, the `extension/` folder), then save as in **Each time the tokens expire**.
+
+Always start this profile with the command above. The feature is on again if you open the profile another way, and Chrome ignores the flags if a window of this profile is already open. Do not sign out of Slack in this profile: that ends the session the server uses.
+
+### What the popup shows
+
+- **Used by your MCP**: Slack workspaces that a workspace name of the server points to, with how the server last started each one. They are ticked. Saving one gets it fresh tokens.
+- **Not used yet**: other Slack workspaces you are signed in to. Nothing is saved for them unless you tick them.
+- **Signed out**: Slack workspaces whose sign-in did not pass the check, with Slack's error. Sign in again at the address shown, then open the popup again.
+- A line for each workspace name that has no matching sign-in in this Chrome.
+
+Each row says which Slack user you are signed in as. For a ticked row, the popup warns you when the server last signed in as another user, because saving makes it act as the user in Chrome.
+
+### Add a workspace
+
+Tick it under **Not used yet**. The popup suggests a name from its Slack address (`arca-fko4122` gives `arca`). A name has lower-case letters, digits, `-` and `_`, at most 32, and starts with a letter or digit. The new workspace goes at the end of the workspaces file. The default workspace does not change.
+
+### Move a name to another Slack workspace
+
+If a company moves to a new Slack workspace, sign in to the new one, tick it under **Not used yet** and pick the existing name under **or use it for an existing workspace instead**. That name then points to the new Slack workspace. A name whose entry has an `xoxp_token` or `xoxb_token` cannot be moved this way, because the server signs in with that token; change it in the workspaces file.
+
+The popup never deletes a workspace. To remove one, edit the workspaces file and restart the service with `make install-local`.
+
+### What happens when you save
+
+The extension checks each token with Slack inside your Slack tab, so Slack sees your own Chrome. It does this when the popup opens and again when you save. If no Slack tab is open, it opens one in the background and closes it again. The helper never calls Slack. It takes the request as a whole: if one item is not valid, it says why and writes nothing. Otherwise it:
+
+1. Writes the workspaces file (mode `0600`). Before that it keeps a backup next to it, as `<file>.bak-<date>-<time>`. Backups hold tokens. It keeps the five newest and deletes older ones.
+2. Writes `~/.config/slack-mcp/token-refresh.json`, which says which Slack team each workspace name means: `{ "workspaces": { "hw": { "team_id": "T0123456789", "domain": "example" } } }`. The team ID is the `T...` part of the address `https://app.slack.com/client/T.../...` when that workspace is open. The popup writes this file when you add or move a workspace. For a name that the file does not have, you can add it by hand or pick the name in the popup.
+3. Sets the service's `SLACK_MCP_USER_AGENT` to your Chrome's user agent and `SLACK_MCP_CUSTOM_TLS` to `1` in `~/Library/LaunchAgents/local.slack-mcp.plist`. It does not set `SLACK_MCP_CUSTOM_TLS` when the file has `SLACK_MCP_PROXY`, because the server refuses the two together.
+4. Restarts the service: it reloads it when step 3 changed the file or the service is not loaded, and only restarts it otherwise. If step 3 fails, it does not restart it. The restart runs apart from the helper, so it finishes also when you close Chrome meanwhile.
+
+The popup then shows for each workspace whether the server started it. The helper's log is `~/Library/Logs/slack-mcp/token-host.log`; it holds no tokens.
+
+**Good to know**
+
+- The server must look like the browser it got the session from. Slack can end a session that a different client uses, and then signs you out in Chrome too.
+- The server shares your Chrome Slack session. If you sign out of Slack in Chrome, the server's session ends too.
+
+To see whether the server signed in at its last start:
+
+```bash
+make check-tokens
+```
+
+It reads the server log (`~/Library/Logs/slack-mcp/server.log`) and does not call Slack, so it does not see a session that ended after the server started.
+
 ## Resources
 
 The Slack MCP Server exposes two special directory resources for easy access to workspace metadata:
