@@ -334,150 +334,6 @@ def test_watch_log_waits_past_a_retry_and_a_half_written_line(tmp_path):
     assert clock.now == 1
 
 
-# --- the polling loop, with a fake browser ----------------------------------
-
-
-class Page:
-    def __init__(self, browser, url="about:blank"):
-        self.browser, self.url = browser, url
-
-    def goto(self, url, **_):
-        self.url = url
-        self.browser.visits.append(url)
-
-    def evaluate(self, _):
-        return self.browser.local_config
-
-
-class Browser:
-    def __init__(self, local_config="", d=D_NEW):
-        self.local_config, self.d, self.visits = local_config, d, []
-        self.pages = [Page(self)]
-
-    def new_page(self):
-        self.pages.append(Page(self))
-        return self.pages[-1]
-
-    def cookies(self):
-        return [
-            {"name": "d", "domain": ".other.com", "value": "no"},
-            {"name": "d", "domain": ".slack.com", "value": self.d},
-        ]
-
-
-def accept(token, d, domain):
-    return {"ok": True, "team_id": token.split("-")[1], "team": "T", "user": "me"}
-
-
-def collect(browser, targets, settings, **kwargs):
-    clock = Clock()
-    output = []
-    kwargs.setdefault("validate", accept)
-    kwargs.setdefault("sleep", clock.sleep)
-    found, problems = rt.collect_tokens(
-        browser, targets, ["hw", "pro"], settings, 100,
-        out=output.append, clock=clock, **kwargs,
-    )
-    assert "xox" not in "\n".join(output)
-    return found, problems, output
-
-
-def test_collect_with_known_teams():
-    browser = Browser(local_config(("T1", "one"), ("T2", "two")))
-    settings = {"workspaces": {"hw": {"team_id": "T1", "domain": "old"},
-                               "pro": {"team_id": "T2"}}}
-    found, problems, _ = collect(browser, ["hw", "pro"], settings)
-    assert problems == {}
-    assert found["hw"]["xoxc"] == "xoxc-T1-new" and found["hw"]["xoxd"] == D_NEW
-    assert found["pro"]["xoxc"] == "xoxc-T2-new"
-    assert settings["workspaces"]["hw"]["domain"] == "one"
-    assert "https://old.slack.com/" in browser.visits
-
-
-def test_collect_asks_which_team_and_leaves_out_used_ones():
-    browser = Browser(local_config(("T1", "one"), ("T2", "two")))
-    settings = {"workspaces": {}}
-    answers = iter(["9", "2", "1"])
-    found, _, output = collect(browser, ["hw", "pro"], settings, ask=lambda _: next(answers))
-    assert settings["workspaces"] == {
-        "hw": {"team_id": "T2", "domain": "two"},
-        "pro": {"team_id": "T1", "domain": "one"},
-    }
-    assert set(found) == {"hw", "pro"}
-    assert sum("Team T2" in o for o in output) == 1
-
-
-def test_collect_asks_again_only_when_the_teams_change():
-    browser = Browser(local_config(("T1", "one")))
-    asked = []
-
-    def ask(_):
-        asked.append(browser.local_config)
-        return "" if len(asked) == 1 else "2"
-
-    clock_ticks = []
-
-    def sleep(_):
-        clock_ticks.append(1)
-        if len(clock_ticks) == 5:
-            browser.local_config = local_config(("T1", "one"), ("T2", "two"))
-        if len(clock_ticks) > 20:
-            raise AssertionError("did not finish")
-
-    found, _, _ = collect(browser, ["hw"], {"workspaces": {}}, ask=ask, sleep=sleep)
-    assert len(asked) == 2
-    assert found["hw"]["xoxc"] == "xoxc-T2-new"
-
-
-def test_collect_times_out_without_hammering_auth_test():
-    browser = Browser(local_config(("T1", "one")))
-    calls = []
-
-    def reject(*args):
-        calls.append(args)
-        return {"ok": False, "error": "invalid_auth"}
-
-    settings = {"workspaces": {"hw": {"team_id": "T1"}}}
-    found, problems, _ = collect(browser, ["hw"], settings, validate=reject)
-    assert found == {} and "invalid_auth" in problems["hw"]
-    assert len(calls) <= 4
-
-
-def test_collect_survives_errors_and_stops_when_the_window_closes():
-    browser = Browser()
-    errors = iter([RuntimeError("navigating"),
-                   RuntimeError("Target page, context or browser has been closed")])
-
-    def cookies():
-        raise next(errors)
-
-    browser.cookies = cookies
-    found, problems, output = collect(browser, ["hw"], {"workspaces": {}})
-    assert found == {} and problems == {"hw": "not signed in"}
-    assert "The browser window was closed." in output
-
-
-def test_tabs_go_to_the_web_client_after_sign_in():
-    browser = Browser()
-    browser.pages = [Page(browser, "https://one.slack.com/ssb/redirect")]
-    rt.Tabs(browser, Clock()).tend(D_NEW)
-    assert browser.pages[0].url == rt.APP_URL
-
-
-def test_tabs_leave_a_sign_in_page_alone_then_reopen_the_client_once():
-    browser = Browser()
-    browser.pages = [Page(browser, "https://slack.com/signin")]
-    clock = Clock()
-    tabs = rt.Tabs(browser, clock)
-    for _ in range(50):
-        tabs.tend(D_NEW)
-        clock.sleep(2)
-        if len(browser.pages) > 1:
-            browser.pages[1].url = "https://slack.com/signin"
-    assert browser.pages[0].url == "https://slack.com/signin"
-    assert browser.visits == [rt.APP_URL]
-
-
 # --- the whole command ------------------------------------------------------
 
 
@@ -489,61 +345,34 @@ def service_file(tmp_path, monkeypatch):
     return path
 
 
-def fake_browser(monkeypatch, found, problems):
-    monkeypatch.setattr(rt, "run_browser", lambda *a, **k: (found, problems))
-
-
-ANSWER = {"team": "HouseWorks", "user": "me"}
-
-
-def test_refresh_writes_validated_workspaces_only(service_file, monkeypatch, capsys):
-    fake_browser(monkeypatch, {"hw": {"xoxc": "xoxc-new", "xoxd": D_NEW, "answer": ANSWER}},
-                 {"pro": "not signed in"})
-    assert rt.main(["--no-restart"]) == 1
-    data = json.loads(service_file.read_text())
-    assert data["workspaces"][0]["xoxc_token"] == "xoxc-new"
-    assert data["workspaces"][1] == workspaces()["workspaces"][1]
-    out = capsys.readouterr().out
-    assert "hw: updated (team HouseWorks, user me); restart the service" in out
-    assert "pro: not signed in, left unchanged" in out
-    assert "xox" not in out
-
-
-def test_refresh_writes_nothing_when_nothing_validated(service_file, monkeypatch, capsys):
+def test_without_check_it_only_points_to_the_extension(service_file, monkeypatch, capsys):
     before = service_file.read_bytes()
-    fake_browser(monkeypatch, {}, {"hw": "not signed in", "pro": "not signed in"})
-    assert rt.main([]) == 1
+    monkeypatch.setattr(rt, "load_workspaces", lambda _: pytest.fail("read the file"))
+    assert rt.main([]) == 0
+    assert "Chrome extension" in capsys.readouterr().out
     assert service_file.read_bytes() == before
-    assert not list(service_file.parent.glob("*.bak-*"))
-    assert "Nothing was written." in capsys.readouterr().out
 
 
-def test_refresh_restarts_and_reports(service_file, monkeypatch, capsys):
-    rt.plist_path().parent.mkdir(parents=True)
-    rt.plist_path().write_text("fake")
-    monkeypatch.setattr(rt, "restart_service", lambda names: ({"hw": ("ready", "")}, "log"))
-    fake_browser(monkeypatch, {"hw": {"xoxc": "xoxc-new", "xoxd": D_NEW, "answer": ANSWER}}, {})
-    assert rt.main(["--only", "hw"]) == 0
-    assert "hw: updated and working (team HouseWorks, user me)" in capsys.readouterr().out
-
-
-def test_ctrl_c_writes_nothing(service_file, monkeypatch, capsys):
+def test_check_command_only_reads(service_file, monkeypatch, capsys):
     before = service_file.read_bytes()
+    seen = []
 
-    def interrupted(*a, **k):
-        raise KeyboardInterrupt
+    def validate(data, targets, settings):
+        seen.extend(targets)
+        return 0
 
-    monkeypatch.setattr(rt, "run_browser", interrupted)
-    assert rt.main([]) == 130
+    monkeypatch.setattr(rt, "check", validate)
+    assert rt.main(["--check", "--only", "hw"]) == 0
+    assert rt.main(["--check", "--file", str(service_file)]) == 0
+    assert seen == ["hw", "hw", "pro"]
     assert service_file.read_bytes() == before
-    assert "Nothing was written." in capsys.readouterr().err
 
 
 def test_unexpected_errors_are_redacted(service_file, monkeypatch, capsys):
     def broken(*a, **k):
         raise RuntimeError(f"Cookie: d={D_NEW} token xoxc-123-abc")
 
-    monkeypatch.setattr(rt, "run_browser", broken)
-    assert rt.main([]) == 1
+    monkeypatch.setattr(rt, "load_workspaces", broken)
+    assert rt.main(["--check"]) == 1
     err = capsys.readouterr().err
-    assert "xox" not in err and "cookie%2B" not in err
+    assert "RuntimeError" in err and "xox" not in err and "cookie%2B" not in err

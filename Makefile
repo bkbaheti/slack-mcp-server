@@ -55,8 +55,16 @@ install-local: ## Build and run as a local macOS launchd service (ARGS="--show-k
 	./scripts/install-local.sh $(ARGS)
 
 .PHONY: refresh-tokens
-refresh-tokens: ## Get fresh Slack browser tokens with Playwright and restart the local service (ARGS="--check", "--only hw", "--no-restart")
-	uv run scripts/refresh_tokens.py $(ARGS)
+refresh-tokens: ## Say how to get fresh Slack browser tokens (ARGS="--check", "--only hw")
+	python3 scripts/refresh_tokens.py $(ARGS)
+
+.PHONY: check-tokens
+check-tokens: ## Test the Slack tokens in the workspaces file
+	python3 scripts/refresh_tokens.py --check $(ARGS)
+
+.PHONY: install-token-helper
+install-token-helper: ## Install the helper for the Chrome token extension (ARGS="--dry-run", "--uninstall")
+	./scripts/install_token_helper.sh $(ARGS)
 
 .PHONY: build-all-platforms
 build-all-platforms: clean tidy format ## Build the project for all platforms

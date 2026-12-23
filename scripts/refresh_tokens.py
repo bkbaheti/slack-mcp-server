@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["playwright==1.66.1"]
-# ///
-"""Get fresh Slack browser tokens and put them in the workspaces file.
+"""Slack browser tokens in the workspaces file: read, test, save, restart.
 
-A Chrome window with its own profile opens. You sign in to Slack there, and
-the script reads the xoxc token and the `d` cookie, checks them with
-auth.test, saves them and restarts the local service.
+To get fresh tokens, use the Chrome extension in extension/; it sends them to
+scripts/token_host.py, which uses this module. Run as a command, this file
+only tests the tokens you have (--check).
+
+Needs only the Python standard library (3.10 or later).
 
 No token or cookie value is ever printed. Pass error text through redact()
 before showing it.
@@ -18,7 +16,6 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import logging
 import os
 import re
 import subprocess
@@ -31,7 +28,6 @@ from datetime import datetime
 from pathlib import Path
 
 LABEL = "local.slack-mcp"
-APP_URL = "https://app.slack.com/client"
 COOKIE_DOMAIN = ".slack.com"
 # The same default the server sends (pkg/transport).
 USER_AGENT = (
@@ -39,9 +35,6 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
-POLL_SECONDS = 2
-RECHECK_SECONDS = 30
-REOPEN_SECONDS = 20
 RESTART_WAIT_SECONDS = 60
 
 
@@ -302,237 +295,6 @@ def describe(answer: dict) -> str:
     return f"team {clean(answer.get('team'), 80)}, user {clean(answer.get('user'), 80)}"
 
 
-# --- browser ----------------------------------------------------------------
-
-
-def _on_app(url: str) -> bool:
-    return urllib.parse.urlparse(url).netloc == urllib.parse.urlparse(APP_URL).netloc
-
-
-def _goto(page, url: str) -> None:
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-    except Exception:  # a redirect, a closed tab or a slow network
-        pass
-
-
-class Tabs:
-    """Keeps a Slack client page around without disturbing the sign-in tabs."""
-
-    def __init__(self, context, clock):
-        self.context = context
-        self.clock = clock
-        self.redirected: set[tuple[int, str]] = set()
-        self.cookie: str | None = None
-        self.reopened_for: str | None = None
-        self.no_app_since: float | None = None
-
-    def open(self, url: str, page=None) -> None:
-        try:
-            page = page or self.context.new_page()
-        except Exception:
-            return
-        _goto(page, url)
-
-    def tend(self, d: str) -> None:
-        pages = list(self.context.pages)
-        if not pages:
-            self.open(APP_URL)
-            return
-        # After sign-in Slack offers the desktop app; go to the web client.
-        for page in pages:
-            url = page.url
-            if "/ssb/redirect" in url and (id(page), url) not in self.redirected:
-                self.redirected.add((id(page), url))
-                _goto(page, APP_URL)
-        app_pages = [p for p in self.context.pages if _on_app(p.url)]
-        # A new sign-in: reload the client so it lists the new teams.
-        if self.cookie is not None and d and d != self.cookie:
-            for page in app_pages:
-                _goto(page, APP_URL)
-        self.cookie = d
-        if app_pages or not d or d == self.reopened_for:
-            self.no_app_since = None
-        elif self.no_app_since is None:
-            self.no_app_since = self.clock()
-        elif self.clock() - self.no_app_since >= REOPEN_SECONDS:
-            self.reopened_for = d
-            self.open(APP_URL)
-
-    def teams(self) -> dict[str, dict]:
-        for page in list(self.context.pages):
-            try:
-                if not _on_app(page.url):
-                    continue
-                raw = page.evaluate("() => window.localStorage.getItem('localConfig_v2')")
-            except Exception:  # navigating or closed
-                continue
-            teams = parse_local_config(raw)
-            if teams:
-                return teams
-        return {}
-
-
-def d_cookie(context) -> str:
-    for cookie in context.cookies():
-        if cookie.get("name") == "d" and cookie.get("domain") == COOKIE_DOMAIN:
-            return cookie.get("value", "")
-    return ""
-
-
-def ask_team(name: str, choices: list[dict], ask, out) -> dict | None:
-    out(f"\nSigned-in Slack teams. Which one is '{name}'?")
-    for i, team in enumerate(choices, 1):
-        out(f"  {i}. {clean(team['name'], 80)} ({team['domain'] or '?'}, {clean(team['id'], 30)})")
-    while True:
-        try:
-            answer = ask("Type the number, or press Enter if it is not in the list yet: ").strip()
-        except EOFError:
-            raise Fail("cannot ask which team is which; run this in a terminal") from None
-        if not answer:
-            return None
-        if answer.isdigit() and 1 <= int(answer) <= len(choices):
-            return choices[int(answer) - 1]
-        out("That is not a number in the list.")
-
-
-def collect_tokens(
-    context,
-    targets: list[str],
-    all_names: list[str],
-    settings: dict,
-    timeout: float,
-    validate=auth_test,
-    ask=input,
-    out=print,
-    clock=time.monotonic,
-    sleep=time.sleep,
-) -> tuple[dict[str, dict], dict[str, str]]:
-    """Poll the browser until every target has a token that Slack accepts.
-
-    Returns (found, problems): found[name] has xoxc, xoxd and the auth.test
-    answer; problems[name] says why a target was not found. Teams chosen by
-    the user are added to settings.
-    """
-    mapping = settings["workspaces"]
-    found: dict[str, dict] = {}
-    problems = {name: "not signed in" for name in targets}
-    rejected: dict[str, tuple[tuple[str, str], float]] = {}
-    asked: dict[str, frozenset] = {}
-
-    tabs = Tabs(context, clock)
-    pages = list(context.pages)
-    tabs.open(APP_URL, pages[0] if pages else None)
-    for name in targets:
-        domain = mapping.get(name, {}).get("domain")
-        if valid_domain(domain):
-            tabs.open(f"https://{domain}{COOKIE_DOMAIN}/")
-
-    deadline = clock() + timeout
-    while len(found) < len(targets) and clock() < deadline:
-        try:
-            d = d_cookie(context)
-            tabs.tend(d)
-            teams = tabs.teams() if d else {}
-        except Exception as e:
-            if "has been closed" in str(e):
-                out("The browser window was closed.")
-                break
-            sleep(POLL_SECONDS)
-            continue
-
-        for name in targets:
-            if name in found or not teams:
-                continue
-            team_id = mapping.get(name, {}).get("team_id")
-            if not team_id:
-                used = {
-                    v.get("team_id") for n, v in mapping.items() if n != name and n in all_names
-                }
-                choices = [teams[t] for t in sorted(teams) if t not in used]
-                if not choices or asked.get(name) == frozenset(teams):
-                    continue
-                asked[name] = frozenset(teams)
-                started = clock()
-                team = ask_team(name, choices, ask, out)
-                deadline += clock() - started
-                if team is None:
-                    continue
-                team_id = team["id"]
-                mapping[name] = {"team_id": team_id, "domain": team["domain"]}
-            team = teams.get(team_id)
-            if team is None:
-                continue
-            candidate = (team["token"], d)
-            last = rejected.get(name)
-            if last and last[0] == candidate and clock() - last[1] < RECHECK_SECONDS:
-                continue
-            try:
-                answer = validate(team["token"], d, team["domain"])
-            except Unreachable as e:
-                problems[name] = f"could not reach Slack to check the token ({clean(e, 60)})"
-                continue
-            problem = auth_problem(answer, team_id)
-            if problem:
-                problems[name] = f"Slack did not accept the token: {problem}"
-                rejected[name] = (candidate, clock())
-                continue
-            found[name] = {"xoxc": team["token"], "xoxd": d, "answer": answer}
-            del problems[name]
-            if team["domain"]:
-                mapping[name]["domain"] = team["domain"]
-            out(f"{name}: signed in ({describe(answer)})")
-
-        if len(found) < len(targets):
-            sleep(POLL_SECONDS)
-    return found, problems
-
-
-def print_instructions(targets: list[str], settings: dict, out=print) -> None:
-    out("\nA Chrome window is opening. In that window, sign in to:")
-    for name in targets:
-        domain = settings["workspaces"].get(name, {}).get("domain")
-        where = f"  ({domain}{COOKIE_DOMAIN})" if valid_domain(domain) else ""
-        out(f"  - {name}{where}")
-    out("If Slack offers to open the desktop app, choose to use Slack in the browser.")
-    out("This script finishes by itself. Press Ctrl-C to stop without changes.")
-    out("Do not sign out of this window later: the server uses this session.\n")
-
-
-def run_browser(targets, all_names, settings, timeout, **collect_args):
-    from playwright.sync_api import sync_playwright  # only this mode needs it
-
-    # After Ctrl-C asyncio logs the lost driver connection; it is only noise.
-    logging.getLogger("asyncio").setLevel(logging.CRITICAL)
-    profile = config_dir() / "browser-profile"
-    private_dir(config_dir())
-    private_dir(profile)
-    print_instructions(targets, settings)
-    with sync_playwright() as pw:
-        try:
-            context = pw.chromium.launch_persistent_context(
-                user_data_dir=str(profile),
-                channel="chrome",
-                headless=False,
-                no_viewport=True,
-                ignore_default_args=["--enable-automation"],
-                args=["--disable-blink-features=AutomationControlled"],
-            )
-        except Exception as e:
-            lines = str(e).strip().splitlines()
-            raise Fail(
-                "could not start Google Chrome. Check that it is installed and that no other "
-                f"refresh-tokens window is open. ({clean(lines[0] if lines else type(e).__name__)})"
-            ) from None
-        try:
-            return collect_tokens(context, targets, all_names, settings, timeout, **collect_args)
-        finally:
-            try:
-                context.close()
-            except Exception:
-                pass
-
-
 # --- service ----------------------------------------------------------------
 
 
@@ -668,68 +430,11 @@ def check(data: dict, targets: list[str], settings: dict, validate=auth_test, ou
     return 1 if failed else 0
 
 
-def refresh(args, path: Path, data: dict, targets: list[str], state: dict) -> int:
-    settings_path = config_dir() / "token-refresh.json"
-    settings = load_settings(settings_path)
-    before = copy.deepcopy(settings)
-    all_names = [w["name"] for w in data["workspaces"]]
-
-    found, problems = run_browser(targets, all_names, settings, args.timeout)
-
-    if settings != before:
-        save_settings(settings_path, settings)
-
-    lines: dict[str, str] = {n: f"{problems[n]}, left unchanged" for n in problems}
-    ok = not problems
-    if found:
-        backup = save_tokens(path, {n: (f["xoxc"], f["xoxd"]) for n, f in found.items()})
-        state["written"] = True
-        print(f"\nSaved new tokens to {path}")
-        print(f"The old file is kept at {backup}")
-
-        status: dict[str, tuple[str, str]] = {}
-        log = None
-        skipped = ""
-        if args.no_restart:
-            skipped = "restart the service to use it"
-        elif not plist_path().is_file():
-            skipped = "the service is not installed, so nothing was restarted"
-        elif os.path.realpath(path) != os.path.realpath(service_workspaces_file()):
-            skipped = "the service reads another file, so it was not restarted"
-        else:
-            status, log = restart_service(list(found))
-
-        for name, result in found.items():
-            who = describe(result["answer"])
-            kind, error = status.get(name, ("", ""))
-            if skipped:
-                lines[name] = f"updated ({who}); {skipped}"
-            elif kind == "ready":
-                lines[name] = f"updated and working ({who})"
-            elif kind == "failed":
-                lines[name] = f"updated, but the server could not start it: {error}"
-                ok = False
-            elif kind == "retrying":
-                lines[name] = f"updated, but the server is still retrying: {error}"
-                ok = False
-            else:
-                lines[name] = (
-                    f"updated ({who}); the server did not say it is ready within "
-                    f"{RESTART_WAIT_SECONDS} s, see {log}"
-                )
-
-    print()
-    for name in targets:
-        print(f"{name}: {lines[name]}")
-    if not found:
-        print("\nNothing was written.")
-    return 0 if ok else 1
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="refresh_tokens.py",
-        description="Get fresh Slack browser tokens and restart the local service.",
+        description="Test the Slack browser tokens in the workspaces file.",
+        epilog="To get fresh tokens, use the Chrome extension (make install-token-helper).",
     )
     parser.add_argument("--file", help="workspaces file (default: the one the service uses)")
     parser.add_argument(
@@ -738,39 +443,31 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="only this workspace; repeat for several (default: all with an xoxc_token)",
     )
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="only test the tokens in the file, without a browser",
-    )
-    parser.add_argument("--no-restart", action="store_true", help="do not restart the service")
-    parser.add_argument(
-        "--timeout",
-        type=int,
-        default=600,
-        metavar="SECONDS",
-        help="how long to wait for the sign-in (default: 600)",
-    )
+    parser.add_argument("--check", action="store_true", help="test the tokens in the file")
     return parser
 
 
+POINTER = """To get fresh Slack tokens, use the Chrome extension:
+  1. Once: run make install-token-helper and load the extension/ folder in Chrome.
+  2. Sign in to Slack at app.slack.com in Chrome.
+  3. Click the "Slack MCP tokens" icon and press the button.
+To test the tokens you have now: make check-tokens"""
+
+
 def main(argv: list[str] | None = None) -> int:
-    # Print each line at once, also when the output is not a terminal (make,
-    # a log file), so the sign-in instructions show before the wait.
     sys.stdout.reconfigure(line_buffering=True)
     args = build_parser().parse_args(argv)
-    state = {"written": False}
+    if not args.check:
+        print(POINTER)
+        return 0
     try:
         path = Path(args.file).expanduser() if args.file else service_workspaces_file()
         data = load_workspaces(path)
         targets = select_targets(data, args.only)
-        if args.check:
-            settings = load_settings(config_dir() / "token-refresh.json")
-            return check(data, targets, settings)
-        return refresh(args, path, data, targets, state)
+        settings = load_settings(config_dir() / "token-refresh.json")
+        return check(data, targets, settings)
     except KeyboardInterrupt:
-        saved = "The new tokens were already saved." if state["written"] else "Nothing was written."
-        print(f"\nStopped. {saved}", file=sys.stderr)
+        print("\nStopped.", file=sys.stderr)
         return 130
     except Fail as e:
         print(f"error: {redact(e)}", file=sys.stderr)

@@ -357,25 +357,40 @@ In multi-workspace mode the resources are registered once per configured workspa
 
 ### When the browser tokens expire
 
-When the browser session ends, a workspace fails with `invalid_auth`. If you run the local macOS service (`make install-local`), get fresh tokens with one command:
+When the browser session ends, a workspace fails with `invalid_auth`. If you run the local macOS service (`make install-local`), you can send fresh tokens to it from your own Chrome with one button.
+
+**Set up once**
+
+1. In this repository, run `make install-token-helper`. It needs python3 3.10 or later.
+2. In Chrome, open `chrome://extensions` and turn on **Developer mode** (top right).
+3. Click **Load unpacked** and select the `extension/` folder of this repository.
+
+The helper runs from this checkout. If you move the folder, run `make install-token-helper` again. To remove it, run `make install-token-helper ARGS=--uninstall` and remove the extension in Chrome.
+
+**Each time the tokens expire**
+
+1. In Chrome, sign in to each Slack workspace at [app.slack.com](https://app.slack.com).
+2. Click the **Slack MCP tokens** icon.
+3. Press **Send Slack sign-in to Slack MCP**. Wait for the result. It can take a minute.
+
+The helper checks the tokens with Slack, saves the ones that work, restarts the service and says for each workspace whether it works. Before it writes, it keeps a backup of the workspaces file next to it, as `<file>.bak-<date>-<time>`. Backups hold tokens. Delete old ones when you do not need them. The helper's log is `~/Library/Logs/slack-mcp/token-host.log`; it holds no tokens.
+
+**Good to know**
+
+- The server shares your Chrome Slack session. If you sign out of Slack in Chrome, the server's session ends too.
+- "Not used by the server" lists Slack workspaces you are signed in to that no workspace in the server's file points to. Nothing is read from them or saved for them.
+- `~/.config/slack-mcp/token-refresh.json` says which Slack team each workspace name means. The extension does not ask; you write this file yourself:
+
+  ```json
+  { "workspaces": { "hw": { "team_id": "T0123456789", "domain": "example" } } }
+  ```
+
+  The team ID is the `T...` part of the address `https://app.slack.com/client/T.../...` when that workspace is open. The domain is the first part of `example.slack.com`. If a company moves to a new Slack workspace, change the team ID (and domain) for that workspace name to the new ones.
+
+To only test the tokens you have:
 
 ```bash
-make refresh-tokens
-```
-
-You need [uv](https://docs.astral.sh/uv/) and Google Chrome.
-
-- A Chrome window opens. Sign in to each workspace in it. You do this the first time, and again only when the session ends.
-- The first time, the script may ask which Slack team belongs to each workspace name. Type the number.
-- The script saves the new tokens and restarts the service. It says for each workspace whether it works.
-- The window keeps its own sign-in in `~/.config/slack-mcp/browser-profile`. Do not sign out there. That ends the server's session.
-- A backup of the workspaces file is kept next to it, as `<file>.bak-<date>-<time>`. Backups hold tokens. Delete old ones when you do not need them.
-- If you chose the wrong team, delete `~/.config/slack-mcp/token-refresh.json` and run it again.
-
-To only test the tokens you have, without a browser:
-
-```bash
-make refresh-tokens ARGS=--check
+make check-tokens
 ```
 
 ### Uploading files and approvals
