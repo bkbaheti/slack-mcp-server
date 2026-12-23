@@ -369,9 +369,35 @@ The helper runs from this checkout. If you move the folder, run `make install-to
 
 **Each time the tokens expire**
 
-1. In Chrome, sign in to each Slack workspace at [app.slack.com](https://app.slack.com).
+1. In Chrome, sign in to each Slack workspace at [app.slack.com](https://app.slack.com). If your Chrome binds Slack sign-ins to your Mac, use the separate profile in **Sign in for the server in a separate Chrome profile** below.
 2. Click the **Slack MCP tokens** icon and wait until it has checked your sign-ins.
 3. Leave the workspaces you want ticked and press **Save and restart**. It can take a minute, and it goes on if you close the popup. Open the popup again within a minute to see the result.
+
+#### Sign in for the server in a separate Chrome profile
+
+Recent Chrome versions bind a Slack sign-in to your Mac. This is Chrome's Device Bound Session Credentials. Slack then sets a short-lived cookie, `dbd`, that only that Chrome can renew, with a key in the Mac's secure hardware. The server cannot renew it. Slack refuses the server's requests with `403 Forbidden`, and after about 30 seconds it ends the session: Slack signs you out in Chrome too. `SLACK_MCP_USER_AGENT` and `SLACK_MCP_CUSTOM_TLS` do not change this.
+
+To see if your sign-in is bound, open Slack in Chrome, open DevTools, and look under **Application > Cookies** for a cookie named `dbd` on `.slack.com`. If it is there, the server cannot use that sign-in.
+
+Sign in for the server in a separate Chrome profile that has the feature turned off. Your normal Chrome keeps it on.
+
+1. Start the profile. It works while your normal Chrome is open:
+
+   ```sh
+   P="$HOME/.config/slack-mcp/chrome-profile"
+   mkdir -p "$P/NativeMessagingHosts" && chmod 700 "$P"
+   cp "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.slack_mcp.tokens.json" "$P/NativeMessagingHosts/"
+   open -na "Google Chrome" --args --user-data-dir="$P" \
+     --disable-features=DeviceBoundSessions,EnableBoundSessionCredentials \
+     --no-first-run --no-default-browser-check
+   ```
+
+   Run `make install-token-helper` first, because the `cp` line copies the file it writes. The copy is there in case Chrome looks for the helper in the profile folder.
+2. In the new window, sign in to each Slack workspace.
+3. Before you save, check that there is no `dbd` cookie (see above). If there is one, quit every window of this profile and start it again with the command.
+4. Load the extension in this profile too (`chrome://extensions`, **Developer mode**, **Load unpacked**, the `extension/` folder), then save as in **Each time the tokens expire**.
+
+Always start this profile with the command above. The feature is on again if you open the profile another way, and Chrome ignores the flags if a window of this profile is already open. Do not sign out of Slack in this profile: that ends the session the server uses.
 
 #### What the popup shows
 
