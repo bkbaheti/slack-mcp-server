@@ -158,22 +158,34 @@ def select_targets(data: dict, only: list[str] | None) -> list[str]:
     return targets
 
 
-def update_tokens(data: dict, updates: dict[str, tuple[str, str]]) -> dict:
-    """A copy of data with new xoxc/xoxd tokens. Nothing else changes."""
+def update_tokens(
+    data: dict, updates: dict[str, tuple[str, str]], added: tuple | list = ()
+) -> dict:
+    """A copy of data with new xoxc/xoxd tokens, and an entry at the end for
+    each name in added. Nothing else changes."""
     out = copy.deepcopy(data)
     for entry in out["workspaces"]:
         if entry["name"] in updates:
             entry["xoxc_token"], entry["xoxd_token"] = updates[entry["name"]]
+    for name in added:
+        xoxc, xoxd = updates[name]
+        out["workspaces"].append({"name": name, "xoxc_token": xoxc, "xoxd_token": xoxd})
     return out
 
 
-def save_tokens(path: Path, updates: dict[str, tuple[str, str]]) -> Path:
+def save_tokens(
+    path: Path, updates: dict[str, tuple[str, str]], added: tuple | list = ()
+) -> Path:
     """Back up the file, then write the new tokens. Returns the backup."""
     data = load_workspaces(path)  # read again: it may have changed meanwhile
-    missing = set(updates) - {w["name"] for w in data["workspaces"]}
+    names = {w["name"] for w in data["workspaces"]}
+    missing = set(updates) - names - set(added)
     if missing:
         raise Fail(f"{', '.join(sorted(missing))} was removed from {path}; nothing was written")
-    new = update_tokens(data, updates)
+    if names & set(added):
+        taken = ", ".join(sorted(names & set(added)))
+        raise Fail(f"{taken} was added to {path} meanwhile; nothing was written")
+    new = update_tokens(data, updates, added)
     backup = backup_file(path)
     write_json_private(path, new)
     if load_workspaces(path) != new:
@@ -512,7 +524,7 @@ def build_parser() -> argparse.ArgumentParser:
 POINTER = """To get fresh Slack tokens, use the Chrome extension:
   1. Once: run make install-token-helper and load the extension/ folder in Chrome.
   2. Sign in to Slack at app.slack.com in Chrome.
-  3. Click the "Slack MCP tokens" icon and press the button.
+  3. Click the "Slack MCP tokens" icon and press "Save and restart".
 To see whether the server signed in at its last start: make check-tokens"""
 
 

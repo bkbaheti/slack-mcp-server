@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Slack MCP tokens",
-  "version": "2.0.0",
-  "description": "Send your Slack sign-in to the Slack MCP server on this Mac.",
+  "version": "3.0.0",
+  "description": "Pick which of your Slack sign-ins the Slack MCP server on this Mac uses.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz2st07mdc522VrrMhSBy5RMVNY1lb7wT5xX7pUMPNvOfX8cxFdFJY5SVNKzgf86Eb+OXEq1u5jXdmFfkUQOQDz2NpXvPslC6hb4TS87aplt1/JWLWNdTZWScCbXgSXAt+x2ImTxVU+l7L2YweM5nCPyQwQm7MRj0Ppl5Go6SFq5UkxQbn6H7pgFhOjH28Wp68tm0iwR/X/f2bE7xJE/TwfvgffDtlSoUC7ceIYCsYJQ2nHQsBhzkZrHkCN8DecnxQWmdegYY2KcDGnMWPwe7E9DEqAKeYgC63+RiiNChd7yHHGJXAQ89Vsu8UirepNkLMEuyJQYhapSM4Ydc3kT5MQIDAQAB",
   "minimum_chrome_version": "110",
-  "permissions": ["cookies", "scripting", "nativeMessaging"],
+  "permissions": ["cookies", "scripting", "nativeMessaging", "storage"],
   "host_permissions": ["https://app.slack.com/*", "https://*.slack.com/*"],
   "action": {
     "default_title": "Slack MCP tokens",

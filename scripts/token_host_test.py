@@ -70,10 +70,17 @@ def team(team_id, token, name="Arca", domain="arca", check=None):
     }
 
 
-def request(*teams, d=D, user_agent=UA):
+def item(action, name, the_team):
+    return {"team": the_team, "action": action, "name": name}
+
+
+def request(*items, d=D, user_agent=UA):
     return {
-        "type": "tokens", "version": 2, "d": d, "user_agent": user_agent, "teams": list(teams)
+        "type": "apply", "version": 3, "d": d, "user_agent": user_agent, "items": list(items)
     }
+
+
+LIST = {"type": "list", "version": 3}
 
 
 def workspaces():
@@ -139,6 +146,29 @@ def by_workspace(response):
     return {r["workspace"]: r for r in response["results"]}
 
 
+ARCA = team("T1", TOKEN_1)  # mapped to hw
+PROC = team("T2", TOKEN_2, "Procedure", "procedure-tech")  # mapped to pro
+NEW = team("T3", TOKEN_3, "Other", "other")  # not mapped
+HW = item("update", "hw", ARCA)
+
+
+def stored():
+    """The workspaces file and the mapping, as they are now."""
+    path = rt.config_dir() / "workspaces.json"
+    settings = rt.load_settings(rt.config_dir() / "token-refresh.json")
+    return json.loads(path.read_text()), settings["workspaces"]
+
+
+def snapshot():
+    """Every file under the temp home, without the helper's log."""
+    home = rt.home()
+    return {
+        str(f.relative_to(home)): f.read_bytes()
+        for f in home.rglob("*")
+        if f.is_file() and f != th.log_path()
+    }
+
+
 # --- framing ----------------------------------------------------------------
 
 
@@ -172,64 +202,72 @@ def test_an_oversized_message_gets_an_error_answer():
 
 
 def test_ping():
-    assert exchange({"type": "ping"}) == {"ok": True, "version": 2}
+    assert exchange({"type": "ping"}) == {"ok": True, "version": 3}
 
 
 # --- validation -------------------------------------------------------------
-
-
-GOOD = team("T1", TOKEN_1)
 
 
 def without(mapping, key):
     return {k: v for k, v in mapping.items() if k != key}
 
 
+def with_team(**changes):
+    return request({**HW, "team": {**ARCA, **changes}})
+
+
 def checked(**changes):
-    return request({**GOOD, "check": {**GOOD["check"], **changes}})
+    return with_team(check={**ARCA["check"], **changes})
 
 
 @pytest.mark.parametrize("message", [
     [],
     {},
-    {"type": "other"},
+    {"type": "other", "version": 3},
     {"type": "ping", "extra": 1},
-    {"type": "tokens", "version": 2, "d": D},
-    {**request(GOOD), "extra": 1},
-    without(request(GOOD), "user_agent"),
-    request(GOOD, d=""),
-    request(GOOD, d=5),
-    request(GOOD, d="a;b"),
-    request(GOOD, d="a b"),
-    request(GOOD, d="a\r\nX: y"),
-    request(GOOD, d="é"),
-    request(GOOD, d="x" * (th.MAX_D + 1)),
-    request(GOOD, user_agent=""),
-    request(GOOD, user_agent=None),
-    request(GOOD, user_agent="curl/8.1"),
-    request(GOOD, user_agent=UA + "\n"),
-    request(GOOD, user_agent=UA + " é"),
-    request(GOOD, user_agent=" " + UA),
-    request(GOOD, user_agent=UA + "x" * (th.MAX_USER_AGENT - len(UA) + 1)),
-    {**request(GOOD), "teams": {}},
-    request(*[team(f"T{i}", TOKEN_1) for i in range(th.MAX_TEAMS + 1)]),
-    request("T1"),
-    request({"id": "T1", "name": "a", "domain": "a"}),
-    request(without(GOOD, "check")),
-    request({**GOOD, "url": "https://x"}),
-    request(GOOD, GOOD),
-    request({**GOOD, "id": "U1"}),
-    request({**GOOD, "id": "T1\n"}),
-    request({**GOOD, "id": 1}),
-    request({**GOOD, "name": None}),
-    request({**GOOD, "name": "x" * 201}),
-    request({**GOOD, "domain": "evil.com/"}),
-    request({**GOOD, "domain": None}),
-    request({**GOOD, "token": "xoxp-1"}),
-    request({**GOOD, "token": "xoxc-1 2"}),
-    request({**GOOD, "token": "xoxc-" + "1" * th.MAX_TOKEN}),
-    request({**GOOD, "check": None}),
-    request({**GOOD, "check": without(GOOD["check"], "error")}),
+    {**LIST, "extra": 1},
+    {"type": "tokens", "version": 3, "d": D, "user_agent": UA, "teams": [ARCA]},
+    {**request(HW), "extra": 1},
+    without(request(HW), "user_agent"),
+    request(HW, d=""),
+    request(HW, d=5),
+    request(HW, d="a;b"),
+    request(HW, d="a b"),
+    request(HW, d="a\r\nX: y"),
+    request(HW, d="é"),
+    request(HW, d="x" * (th.MAX_D + 1)),
+    request(HW, user_agent=""),
+    request(HW, user_agent=None),
+    request(HW, user_agent="curl/8.1"),
+    request(HW, user_agent=UA + "\n"),
+    request(HW, user_agent=UA + " é"),
+    request(HW, user_agent=" " + UA),
+    request(HW, user_agent=UA + "x" * (th.MAX_USER_AGENT - len(UA) + 1)),
+    request(),
+    {**request(HW), "items": {}},
+    request(*[HW] * (th.MAX_TEAMS + 1)),
+    request("hw"),
+    request(without(HW, "action")),
+    request({**HW, "extra": 1}),
+    request({**HW, "action": "delete"}),
+    request({**HW, "action": None}),
+    request({**HW, "name": None}),
+    request({**HW, "name": "x" * 201}),
+    request({**HW, "team": "T1"}),
+    request({**HW, "team": without(ARCA, "check")}),
+    with_team(url="https://x"),
+    with_team(id="U1"),
+    with_team(id="T1\n"),
+    with_team(id=1),
+    with_team(name=None),
+    with_team(name="x" * 201),
+    with_team(domain="evil.com/"),
+    with_team(domain=None),
+    with_team(token="xoxp-1"),
+    with_team(token="xoxc-1 2"),
+    with_team(token="xoxc-" + "1" * th.MAX_TOKEN),
+    with_team(check=None),
+    with_team(check=without(ARCA["check"], "error")),
     checked(extra=1),
     checked(ok="true"),
     checked(ok=1),
@@ -242,36 +280,46 @@ def checked(**changes):
     checked(error={"a": 1}),
 ])
 def test_bad_requests_are_refused(message):
-    path = setup(MAPPING)
+    setup(MAPPING)
     install_plist()
-    before = path.read_bytes(), rt.plist_path().read_bytes()
+    before = snapshot()
     response = exchange(message)
     assert response["ok"] is False and response["error"]
-    assert (path.read_bytes(), rt.plist_path().read_bytes()) == before
+    assert snapshot() == before
 
 
 @pytest.mark.parametrize("message", [
-    {"type": "tokens", "d": D, "teams": [without(GOOD, "check")]},  # the old extension
-    without(request(GOOD), "version"),
-    {**request(GOOD), "version": 1},
-    {**request(GOOD), "version": "2"},
-    {**request(GOOD), "version": 2.0},
+    {"type": "tokens", "d": D, "teams": [without(ARCA, "check")]},  # version 1
+    {"type": "tokens", "version": 2, "d": D, "user_agent": UA, "teams": [ARCA]},
+    without(request(HW), "version"),
+    {**request(HW), "version": 2},
+    {**request(HW), "version": 4},
+    {**request(HW), "version": "3"},
+    {**request(HW), "version": 3.0},
+    {"type": "list"},
+    {"type": "list", "version": 2},
 ])
-def test_an_old_extension_is_told_to_reload(message):
-    path = setup(MAPPING)
-    before = path.read_bytes()
+def test_another_version_is_told_to_reload(message):
+    setup(MAPPING)
+    before = snapshot()
     response = exchange(message)
     assert response["ok"] is False and "reload it in chrome://extensions" in response["error"]
-    assert path.read_bytes() == before
+    assert snapshot() == before
 
 
 def test_limits_are_inclusive_and_an_unknown_domain_is_allowed():
     check = {"ok": True, "team_id": "T" * 32, "team": "x" * 200, "user": "x" * 200,
              "error": "x" * 200}
-    teams = [team(f"T{i}", TOKEN_1, domain="", check=check) for i in range(th.MAX_TEAMS)]
+    items = [item("add", f"w{i}", team(f"T{i}", TOKEN_1, domain="", check=check))
+             for i in range(th.MAX_TEAMS)]
     long_ua = UA + "x" * (th.MAX_USER_AGENT - len(UA))
-    message = request(*teams, d="x" * th.MAX_D, user_agent=long_ua)
-    assert th.parse_request(message)[0] == "tokens"
+    message = request(*items, d="x" * th.MAX_D, user_agent=long_ua)
+    assert th.parse_request(message) == message
+
+
+def test_the_name_rule_is_the_servers():
+    source = (HERE.parent / "pkg" / "provider" / "workspaces.go").read_text()
+    assert f"regexp.MustCompile(`^{th.NAME_PATTERN}$`)" in source
 
 
 def test_the_helper_cannot_call_slack():
@@ -281,93 +329,220 @@ def test_the_helper_cannot_call_slack():
             assert module not in source, (name, module)
 
 
-# --- mapping and validation -------------------------------------------------
+# --- list -------------------------------------------------------------------
 
 
-def test_tokens_are_saved_and_unused_teams_named_without_tokens():
-    path = setup(MAPPING)
-    response = exchange(
-        request(team("T1", TOKEN_1, domain="arca"), team("T3", TOKEN_3, "Other", "other"))
+def write_log(*lines):
+    rt.default_log_path().parent.mkdir(parents=True, exist_ok=True)
+    rt.default_log_path().write_text("".join(json.dumps(x) + "\n" for x in lines))
+
+
+def test_list_gives_the_workspaces_without_tokens():
+    path = setup({**MAPPING, "gone": {"team_id": "T9"}})
+    data = {"default_workspace": "pro", **workspaces()}
+    path.write_text(json.dumps(data))
+    write_log(
+        {"message": "Workspace is fully ready", "workspace": "bot"},  # before this start
+        {"message": "Creating HTTP server"},
+        {"message": "Workspace is fully ready", "workspace": "hw"},
+        {"message": "Workspace is unavailable", "workspace": "pro",
+         "error": f"invalid_auth {TOKEN_2}"},
     )
-    results = by_workspace(response)
-    assert results["hw"]["status"] == "updated" and results["hw"]["team"] == "Team T1"
-    assert "not installed" in results["hw"]["detail"]  # restart skipped: no plist
-    assert response["user_agent_updated"] is False
-    assert results["pro"] == {
-        "workspace": "pro", "team": "proc", "status": "not_signed_in", "detail": ""
+    before = snapshot()
+    assert exchange(LIST) == {
+        "ok": True,
+        "default_workspace": "pro",
+        "workspaces": [
+            {"name": "hw", "team_id": "T1", "domain": "old", "status": "working", "detail": ""},
+            {"name": "pro", "team_id": "T2", "domain": "proc", "status": "failed",
+             "detail": "invalid_auth <redacted>"},
+            {"name": "bot", "team_id": None, "domain": None, "status": "unknown", "detail": ""},
+        ],
     }
-    assert set(results) == {"hw", "pro"}
-    assert response["unused_teams"] == [{"name": "Other", "domain": "other"}]
-
-    data = json.loads(path.read_text())["workspaces"]
-    assert (data[0]["xoxc_token"], data[0]["xoxd_token"]) == (TOKEN_1, D)
-    assert data[1:] == workspaces()["workspaces"][1:]
-    assert len(list(path.parent.glob("workspaces.json.bak-*"))) == 1
-    assert rt.load_settings(rt.config_dir() / "token-refresh.json")["workspaces"]["hw"] == {
-        "team_id": "T1", "domain": "arca"
-    }
-    assert stat.S_IMODE(os.stat(th.log_path()).st_mode) == 0o600
-    assert "hw: updated" in th.log_path().read_text()
+    assert snapshot() == before
 
 
-@pytest.mark.parametrize("check, detail", [
-    ({**check_of("T1"), "team_id": "T9"}, "another team"),
-    ({**check_of("T1"), "team_id": ""}, "another team"),
-    (check_of("T1", ok=False, error="invalid_auth"), "invalid_auth"),
-    ({**check_of("T1"), "ok": False}, "not ok"),
-    (check_of("T1", ok=False, error="no answer from Slack"), "no answer from Slack"),
-    (check_of("T1", ok=False, error=f"bad d={D} {TOKEN_1}"), "the check in Chrome failed"),
+@pytest.mark.parametrize("message, status, detail", [
+    ("Authenticated to Slack", "unknown", "signed in, not reported ready yet"),
+    ("Workspace did not start, retrying in the background", "failed", "still retrying: boom"),
 ])
-def test_a_token_that_did_not_pass_the_check_writes_nothing(check, detail):
+def test_list_states(message, status, detail):
+    setup(MAPPING)
+    write_log({"message": message, "workspace": "hw", "error": "boom"})
+    hw = exchange(LIST)["workspaces"][0]
+    assert hw["status"] == status and detail in hw["detail"]
+
+
+def test_list_without_a_log_or_a_mapping():
+    setup({})
+    rt.config_dir().joinpath("token-refresh.json").unlink()
+    response = exchange(LIST)
+    assert response["default_workspace"] == ""
+    assert [w["team_id"] for w in response["workspaces"]] == [None, None, None]
+    assert {w["status"] for w in response["workspaces"]} == {"unknown"}
+    assert response["workspaces"][0]["detail"] == "the server log cannot be read"
+
+
+# --- apply ------------------------------------------------------------------
+
+
+def test_update_replaces_only_that_workspaces_tokens():
     path = setup(MAPPING)
-    install_plist()  # and the service is left alone
-    before = path.read_bytes(), rt.plist_path().read_bytes()
-    response = exchange(request(team("T1", TOKEN_1, check=check)))
-    result = by_workspace(response)["hw"]
-    assert result["status"] == "invalid" and detail in result["detail"]
+    response = exchange(request(HW))
     assert response["user_agent_updated"] is False
-    assert (path.read_bytes(), rt.plist_path().read_bytes()) == before
-    assert not list(path.parent.glob("*.bak-*"))
+    result = by_workspace(response)["hw"]
+    assert (result["status"], result["action"], result["team"]) == ("updated", "update", "Team T1")
+    assert "not installed" in result["detail"]  # restart skipped: no plist
+    assert set(by_workspace(response)) == {"hw"}
+
+    data, mapping = stored()
+    hw = data["workspaces"][0]
+    assert (hw["xoxc_token"], hw["xoxd_token"]) == (TOKEN_1, D)
+    assert data["workspaces"][1:] == workspaces()["workspaces"][1:]
+    assert mapping == {"hw": {"team_id": "T1", "domain": "arca"}, "pro": MAPPING["pro"]}
+    assert len(list(path.parent.glob("workspaces.json.bak-*"))) == 1
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(th.log_path()).st_mode) == 0o600
+    assert "saved (update hw)" in th.log_path().read_text()
 
 
-def test_one_failed_check_does_not_stop_the_other_workspace():
+def test_add_appends_a_workspace_and_maps_it():
     path = setup(MAPPING)
-    failed = check_of("T2", ok=False, error="invalid_auth")
-    response = exchange(request(GOOD, team("T2", TOKEN_2, check=failed)))
-    results = by_workspace(response)
-    assert (results["hw"]["status"], results["pro"]["status"]) == ("updated", "invalid")
-    data = json.loads(path.read_text())["workspaces"]
-    assert data[1] == workspaces()["workspaces"][1]
+    data = {"default_workspace": "pro", **workspaces(), "extra": {"keep": True}}
+    path.write_text(json.dumps(data))
+    response = exchange(request(item("add", "other-2", NEW)))
+    assert by_workspace(response)["other-2"]["action"] == "add"
+
+    new, mapping = stored()
+    assert new["workspaces"][:3] == data["workspaces"]
+    assert new["workspaces"][3] == {"name": "other-2", "xoxc_token": TOKEN_3, "xoxd_token": D}
+    assert list(new) == list(data)
+    assert (new["default_workspace"], new["extra"]) == ("pro", {"keep": True})
+    assert mapping == {**MAPPING, "other-2": {"team_id": "T3", "domain": "other"}}
+    assert stat.S_IMODE(os.stat(rt.config_dir() / "token-refresh.json").st_mode) == 0o600
 
 
-def test_an_unmapped_workspace_and_its_team_are_reported():
-    setup({"pro": MAPPING["pro"]})
-    response = exchange(request(GOOD, team("T2", TOKEN_2)))
-    results = by_workspace(response)
-    assert results["hw"]["status"] == "invalid"
-    assert "token-refresh.json" in results["hw"]["detail"]
-    assert results["pro"]["status"] == "updated"
-    assert response["unused_teams"] == [{"name": "Arca", "domain": "arca"}]
+def test_add_without_a_mapping_file_or_a_domain():
+    setup({})
+    rt.config_dir().joinpath("token-refresh.json").unlink()
+    exchange(request(item("add", "a" * 32, team("T3", TOKEN_3, domain=""))))
+    data, mapping = stored()
+    assert data["workspaces"][-1]["name"] == "a" * 32
+    assert mapping == {"a" * 32: {"team_id": "T3"}}
 
 
-def test_a_team_of_a_non_browser_workspace_is_not_called_unused():
-    setup({**MAPPING, "bot": {"team_id": "T3"}})
-    response = exchange(request(team("T3", TOKEN_3)))
-    assert response["unused_teams"] == []
+@pytest.mark.parametrize("domain", ["other", ""])
+def test_move_points_a_workspace_to_another_team(domain):
+    setup(MAPPING)
+    moved = team("T3", TOKEN_3, "Other", domain)
+    assert by_workspace(exchange(request(item("move", "hw", moved))))["hw"]["action"] == "move"
+    data, mapping = stored()
+    assert data["workspaces"][0] == {"name": "hw", "xoxc_token": TOKEN_3, "xoxd_token": D}
+    assert data["workspaces"][1:] == workspaces()["workspaces"][1:]
+    # the old team's domain goes with the old team
+    assert mapping["hw"] == ({"team_id": "T3", "domain": domain} if domain else {"team_id": "T3"})
+
+
+def test_move_onto_a_workspace_that_has_no_mapping():
+    setup({})
+    exchange(request(item("move", "pro", NEW)))
+    assert stored()[1] == {"pro": {"team_id": "T3", "domain": "other"}}
+
+
+def test_several_items_at_once_keep_the_order():
+    setup({"hw": MAPPING["hw"]})
+    exchange(request(
+        item("add", "zed", NEW), HW, item("move", "pro", PROC),
+        item("add", "abc", team("T4", TOKEN_3)),
+    ))
+    data, mapping = stored()
+    assert [w["name"] for w in data["workspaces"]] == ["hw", "pro", "bot", "zed", "abc"]
+    assert set(mapping) == {"hw", "pro", "zed", "abc"}
+
+
+def failed(team_id="T1", **changes):
+    return team(team_id, TOKEN_1, check={**check_of(team_id), **changes})
+
+
+OAUTH = item("move", "bot", NEW)
+
+
+@pytest.mark.parametrize("items, problem", [
+    *[([item("add", name, NEW)], "is not a valid name")
+      for name in ("", "Arca", "-a", "_a", "a b", "a.b", "a\n", "é", "a" * 33)],
+    ([item("add", "hw", NEW)], "this name is already taken"),
+    ([item("add", "stale", NEW)], "this name is already taken"),  # in the mapping only
+    ([item("add", "new", ARCA)], "Arca is already used by hw"),
+    ([item("add", "new", team("T8", TOKEN_1))], "is already used by stale"),
+    ([item("move", "pro", ARCA)], "Arca is already used by hw"),
+    ([item("move", "nope", NEW)], "nope: there is no such workspace"),
+    ([OAUTH], "it has an OAuth token"),
+    ([item("update", "nope", ARCA)], "nope: there is no such workspace"),
+    ([item("update", "pro", ARCA)], "not the Slack workspace it points to"),
+    ([item("update", "hw", NEW)], "not the Slack workspace it points to"),
+    ([item("update", "hw", failed(ok=False, error="invalid_auth"))], "failed: invalid_auth"),
+    ([item("update", "hw", failed(ok=False))], "failed: not ok"),
+    ([item("update", "hw", failed(team_id="T9") | {"check": check_of("T9")})],
+     "not the Slack workspace"),
+    ([item("update", "hw", failed("T1") | {"check": check_of("T9")})], "another team"),
+    ([item("add", "new", team("T3", TOKEN_3, check=check_of("T3", ok=False, error="x")))],
+     "failed: x"),
+    ([item("move", "hw", team("T3", TOKEN_3, check=check_of("T9")))], "another team"),
+    ([item("add", "new", NEW), item("add", "new", team("T4", TOKEN_1))],
+     "the name new is picked twice"),
+    ([HW, item("move", "hw", NEW)], "the name hw is picked twice"),
+    ([item("add", "one", NEW), item("add", "two", NEW)], "Slack workspace Other is picked twice"),
+    # one good item does not get through with a bad one
+    ([HW, item("add", "Bad", NEW)], "is not a valid name"),
+    ([item("add", "good", NEW), item("update", "pro", ARCA)], "not the Slack workspace"),
+])
+def test_a_refused_request_writes_nothing(items, problem):
+    setup({**MAPPING, "stale": {"team_id": "T8"}})
+    install_plist()  # and the service is left alone
+    before = snapshot()
+    response = exchange(request(*items))
+    assert response["ok"] is False and response["error"] == "nothing was changed"
+    assert any(problem in p for p in response["problems"]), response["problems"]
+    assert snapshot() == before
+    assert "refused: " in th.log_path().read_text()
+
+
+def test_every_problem_has_its_own_message():
+    setup(MAPPING)
+    response = exchange(request(item("add", "Bad", ARCA), item("move", "nope", NEW)))
+    assert len(response["problems"]) == 3
+
+
+def test_a_failed_mapping_write_puts_the_workspaces_file_back(monkeypatch):
+    path = setup(MAPPING)
+    install_plist()
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rt, "save_settings", fail)
+    response = exchange(request(item("add", "new", NEW)))
+    assert response["ok"] is False and "nothing was changed" in response["error"]
+    assert json.loads(path.read_text()) == workspaces()
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+def test_an_unchanged_mapping_is_not_written(monkeypatch):
+    setup({"hw": {"team_id": "T1", "domain": "arca"}})
+    monkeypatch.setattr(rt, "save_settings", lambda *_: pytest.fail("written"))
+    assert exchange(request(HW))["ok"] is True
 
 
 def test_the_known_domain_is_kept_when_the_team_has_none():
     setup(MAPPING)
-    exchange(request(team("T1", TOKEN_1, domain="")))
-    settings = rt.load_settings(rt.config_dir() / "token-refresh.json")
-    assert settings["workspaces"]["hw"]["domain"] == "old"
+    exchange(request(item("update", "hw", team("T1", TOKEN_1, domain=""))))
+    assert stored()[1]["hw"] == {"team_id": "T1", "domain": "old"}
 
 
-def test_a_team_name_that_holds_secrets_is_cleaned():
+def test_names_that_hold_secrets_are_cleaned():
     setup(MAPPING)
-    name = f"x {TOKEN_1} d={D}\n"
-    response = exchange(request(team("T3", TOKEN_3, name=name), GOOD))
-    assert "<redacted>" in response["unused_teams"][0]["name"]
+    response = exchange(request(item("add", f"d={D}", team("T1", TOKEN_1, name=f"x {TOKEN_1}"))))
+    assert any("<redacted>" in p for p in response["problems"])
 
 
 # --- restart ----------------------------------------------------------------
@@ -389,9 +564,25 @@ def test_restart_outcomes(monkeypatch, state, status, detail):
         return ({"hw": state} if state else {}), "server.log"
 
     monkeypatch.setattr(rt, "restart_service", restart)
-    result = by_workspace(exchange(request(GOOD)))["hw"]
+    result = by_workspace(exchange(request(HW)))["hw"]
     assert seen == [(["hw"], False)]
     assert result["status"] == status and detail in result["detail"]
+
+
+def test_every_applied_name_is_waited_for(monkeypatch):
+    setup(MAPPING)
+    install_plist(SLACK_MCP_USER_AGENT=UA, SLACK_MCP_CUSTOM_TLS="1")
+    seen = []
+
+    def restart(names, reload=False):
+        seen.extend(names)
+        return {"new": ("ready", "")}, "server.log"
+
+    monkeypatch.setattr(rt, "restart_service", restart)
+    results = by_workspace(exchange(request(HW, item("add", "new", NEW))))
+    assert seen == ["hw", "new"]
+    assert results["new"]["status"] == "updated_and_working"
+    assert results["hw"]["status"] == "updated"
 
 
 def test_a_failed_restart_still_reports_the_saved_tokens(monkeypatch):
@@ -402,7 +593,7 @@ def test_a_failed_restart_still_reports_the_saved_tokens(monkeypatch):
         raise rt.Fail(f"the new tokens are saved, but the restart failed ({TOKEN_1})")
 
     monkeypatch.setattr(rt, "restart_service", restart)
-    response = exchange(request(GOOD))
+    response = exchange(request(HW))
     result = by_workspace(response)["hw"]
     assert result["status"] == "failed_to_start" and "saved" in result["detail"]
     assert response["user_agent_updated"] is True  # the plist was written
@@ -468,7 +659,7 @@ def test_a_new_user_agent_is_written_and_the_service_reloaded(monkeypatch, env):
     setup(MAPPING)
     install_plist(**env)
     launchctl = use(monkeypatch, Launchctl())
-    response = exchange(request(GOOD))
+    response = exchange(request(HW))
     assert response["user_agent_updated"] is True
     assert by_workspace(response)["hw"]["status"] == "updated_and_working"
     assert plist_env() == {
@@ -488,7 +679,7 @@ def test_the_same_user_agent_only_restarts_the_service(monkeypatch):
     install_plist(SLACK_MCP_USER_AGENT=UA, SLACK_MCP_CUSTOM_TLS="1")
     before = rt.plist_path().read_bytes()
     launchctl = use(monkeypatch, Launchctl())
-    response = exchange(request(GOOD))
+    response = exchange(request(HW))
     assert response["user_agent_updated"] is False
     assert by_workspace(response)["hw"]["status"] == "updated_and_working"
     assert rt.plist_path().read_bytes() == before
@@ -499,7 +690,7 @@ def test_a_missing_custom_tls_is_set_and_reloads(monkeypatch):
     setup(MAPPING)
     install_plist(SLACK_MCP_USER_AGENT=UA)
     launchctl = use(monkeypatch, Launchctl())
-    assert exchange(request(GOOD))["user_agent_updated"] is False
+    assert exchange(request(HW))["user_agent_updated"] is False
     assert plist_env()["SLACK_MCP_CUSTOM_TLS"] == "1"
     assert verbs(launchctl) == RELOAD
 
@@ -508,7 +699,7 @@ def test_custom_tls_is_not_added_next_to_a_proxy(monkeypatch):
     setup(MAPPING)
     install_plist(SLACK_MCP_PROXY="http://127.0.0.1:8888")
     use(monkeypatch, Launchctl())
-    assert exchange(request(GOOD))["user_agent_updated"] is True
+    assert exchange(request(HW))["user_agent_updated"] is True
     assert "SLACK_MCP_CUSTOM_TLS" not in plist_env()
 
 
@@ -520,7 +711,7 @@ def test_a_user_agent_reaches_the_plist_unchanged(monkeypatch, user_agent):
     setup(MAPPING)
     install_plist(SLACK_MCP_USER_AGENT=OLD_UA)
     use(monkeypatch, Launchctl())
-    assert exchange(request(GOOD, user_agent=user_agent))["user_agent_updated"] is True
+    assert exchange(request(HW, user_agent=user_agent))["user_agent_updated"] is True
     assert plist_env()["SLACK_MCP_USER_AGENT"] == user_agent
 
 
@@ -530,7 +721,7 @@ def test_a_plist_that_cannot_be_edited_stops_the_restart(monkeypatch):
     before = rt.plist_path().read_bytes()
     monkeypatch.setattr(rt, "PLISTBUDDY", "/usr/bin/false")
     # restart_service and launchctl stay the ones that fail the test.
-    response = exchange(request(GOOD))
+    response = exchange(request(HW))
     result = by_workspace(response)["hw"]
     assert result["status"] == "failed_to_start" and "not restarted" in result["detail"]
     assert response["user_agent_updated"] is False
@@ -543,7 +734,7 @@ def test_a_failed_reload_is_reported(monkeypatch):
     setup(MAPPING)
     install_plist()
     launchctl = use(monkeypatch, Launchctl(bootstrap_fails=True))
-    response = exchange(request(GOOD))
+    response = exchange(request(HW))
     result = by_workspace(response)["hw"]
     assert result["status"] == "failed_to_start" and "make install-local" in result["detail"]
     assert response["user_agent_updated"] is True
@@ -556,12 +747,12 @@ def test_a_failed_reload_is_reported(monkeypatch):
 def test_unexpected_errors_are_redacted(monkeypatch):
     setup(MAPPING)
 
-    def save(path, updates):
+    def save(path, updates, added):
         token, d = updates["hw"]
         raise RuntimeError(f"Cookie: d={d} token {token}; bare {urllib.parse.unquote(d)}")
 
     monkeypatch.setattr(rt, "save_tokens", save)
-    response = exchange(request(GOOD))
+    response = exchange(request(HW))
     assert response["ok"] is False and response["error"].startswith("RuntimeError")
     assert "RuntimeError" in th.log_path().read_text()
 
@@ -571,14 +762,15 @@ def test_a_cookie_no_pattern_knows_is_still_removed():
     plain = "plaincookievalue0123"
     # Long enough that shortening it first would leave a part of the cookie.
     check = check_of("T1", ok=False, error="x" * 70 + plain)
-    response = exchange(request(team("T1", TOKEN_1, check=check), d=plain))
-    detail = by_workspace(response)["hw"]["detail"]
+    bad = item("update", "hw", team("T1", TOKEN_1, check=check))
+    response = exchange(request(bad, d=plain))
+    detail = response["problems"][0]
     assert "<redacted>" in detail and "plaincook" not in detail
     assert "plaincook" not in th.log_path().read_text()
 
 
 def test_a_missing_workspaces_file_is_an_error():
-    response = exchange(request(GOOD))
+    response = exchange(request(HW))
     assert response["ok"] is False and "not found" in response["error"]
 
 
@@ -601,10 +793,11 @@ def run_host(temp_home, message):
 
 
 def test_the_process_answers_with_one_frame(temp_home):
-    assert run_host(temp_home, {"type": "ping"}) == {"ok": True, "version": 2}
-    setup({})  # nothing is mapped, so nothing is saved
-    answer = run_host(temp_home, request(GOOD))
-    assert [r["status"] for r in answer["results"]] == ["invalid", "invalid"]
+    assert run_host(temp_home, {"type": "ping"}) == {"ok": True, "version": 3}
+    setup({})
+    assert [w["name"] for w in run_host(temp_home, LIST)["workspaces"]] == ["hw", "pro", "bot"]
+    answer = run_host(temp_home, request(item("add", "other", NEW)))  # no plist: no restart
+    assert [r["status"] for r in answer["results"]] == ["updated"]
 
 
 def test_other_output_cannot_break_the_frames():

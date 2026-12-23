@@ -1,5 +1,5 @@
 body {
-  width: 320px;
+  width: 360px;
   margin: 0;
   padding: 12px;
   font: 13px/1.45 system-ui, sans-serif;
@@ -7,8 +7,66 @@ body {
   background: #fff;
 }
 
-button {
+h2 {
+  margin: 12px 0 4px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.7;
+}
+
+p {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+p:empty {
+  margin: 0;
+}
+
+.row {
+  margin: 6px 0;
+}
+
+.team {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.row > .hint,
+.details {
+  margin-left: 24px;
+}
+
+.details label {
+  display: block;
+  margin: 4px 0;
+}
+
+.hint {
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.warning {
+  color: #9a5b00;
+}
+
+.off {
+  opacity: 0.55;
+}
+
+input[type="text"],
+select {
+  font: inherit;
+}
+
+#apply {
   width: 100%;
+  margin-top: 12px;
   padding: 8px;
   font: inherit;
   font-weight: 600;
@@ -19,17 +77,13 @@ button {
   cursor: pointer;
 }
 
-button:disabled {
+#apply:disabled {
   opacity: 0.6;
   cursor: default;
 }
 
-#status p {
-  margin: 8px 0 0;
-  overflow-wrap: anywhere;
-}
-
 @media (prefers-color-scheme: dark) {
   body { color: #e6e9ef; background: #1f2229; }
-  button { background: #4a5f8a; }
+  #apply { background: #4a5f8a; }
+  .warning { color: #f0b354; }
 }

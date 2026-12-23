@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Chrome native messaging host for the "Slack MCP tokens" extension.
 
-The extension sends the d cookie, the browser's user agent and the signed-in
-teams, each with the result of an auth.test that the extension made inside the
-browser. This host never calls Slack: it saves the tokens that passed, gives the
-local service the same user agent and restarts it. Chrome starts it through the
-wrapper that scripts/install_token_helper.sh writes, one request per launch.
+Requests: "list" gives the configured workspaces and how the server last
+started them. "apply" carries the d cookie, the browser's user agent and the
+teams the user picked, each with the result of an auth.test that the extension
+made inside the browser. This host never calls Slack: it updates, adds or moves
+workspaces, gives the local service the same user agent and restarts it. Chrome
+starts it through the wrapper that scripts/install_token_helper.sh writes, one
+request per launch.
 
 stdout carries only protocol frames (4-byte little-endian length, then UTF-8
 JSON). No token or cookie value goes into a response or into the log.
@@ -26,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import refresh_tokens as rt  # noqa: E402
 
-VERSION = 2  # of the request; an older extension sends none
+VERSION = 3  # of the request; an older extension sends 2, or none
 MAX_MESSAGE = 1 << 20
 MAX_TEAMS = 50
 MAX_D = 4096
@@ -35,14 +37,19 @@ MAX_NAME = 200
 MAX_DOMAIN = 100
 MAX_USER_AGENT = 512
 
-REQUEST_KEYS = {"type", "version", "d", "user_agent", "teams"}
+APPLY_KEYS = {"type", "version", "d", "user_agent", "items"}
+ITEM_KEYS = {"team", "action", "name"}
+ACTIONS = ("update", "add", "move")
+# The same rule as workspaceNamePattern in pkg/provider/workspaces.go.
+NAME_PATTERN = r"[a-z0-9][a-z0-9_-]{0,31}"
+TEAM_ID_PATTERN = r"[TE][A-Z0-9]+"
 TEAM_KEYS = {"id", "name", "domain", "token", "check"}
 # The text fields of a team's check, with their longest length; and "ok".
 CHECK_TEXT = {"team_id": 32, "team": MAX_NAME, "user": MAX_NAME, "error": 200}
 CHECK_KEYS = {"ok", *CHECK_TEXT}
 RELOAD_EXTENSION = (
     "the extension is out of date: reload it in chrome://extensions, "
-    "then press the button again"
+    "then open it again"
 )
 
 
@@ -144,21 +151,38 @@ def _valid_check(check: object) -> bool:
     )
 
 
-def parse_request(message: object) -> tuple[str, str, str, list[dict]]:
-    """(type, d, user agent, teams) of a well-formed request; else refused."""
+def _check_team(team: object) -> None:
+    if not isinstance(team, dict) or set(team) != TEAM_KEYS:
+        raise BadRequest("a team must have exactly id, name, domain, token and check")
+    if not _matches(team["id"], TEAM_ID_PATTERN, 32):
+        raise BadRequest("a team id is malformed")
+    if not isinstance(team["name"], str) or len(team["name"]) > MAX_NAME:
+        raise BadRequest("a team name is malformed")
+    domain = team["domain"]
+    # "" means unknown.
+    if domain != "" and not (rt.valid_domain(domain) and len(domain) <= MAX_DOMAIN):
+        raise BadRequest("a team domain is malformed")
+    if not _matches(team["token"], r"xoxc-[A-Za-z0-9-]+", MAX_TOKEN):
+        raise BadRequest("a team token is malformed")
+    if not _valid_check(team["check"]):
+        raise BadRequest("a team check is malformed")
+
+
+def parse_request(message: object) -> dict:
+    """The message, when its shape is right; anything else is refused."""
     if not isinstance(message, dict):
         raise BadRequest("the request is not an object")
     kind = message.get("type")
     if kind == "ping" and set(message) == {"type"}:
-        return "ping", "", "", []
-    if kind != "tokens":
-        raise BadRequest("unknown request")
+        return message
     version = message.get("version")
     if type(version) is not int or version != VERSION:
         raise BadRequest(RELOAD_EXTENSION)
-    if set(message) != REQUEST_KEYS:
+    if kind == "list" and set(message) == {"type", "version"}:
+        return message
+    if kind != "apply" or set(message) != APPLY_KEYS:
         raise BadRequest("unknown request")
-    d, teams, user_agent = message["d"], message["teams"], message["user_agent"]
+    d, items, user_agent = message["d"], message["items"], message["user_agent"]
     # Printable ASCII without space or ";": it goes into a Cookie header.
     if not _matches(d, r"[!-:<-~]+", MAX_D):
         raise BadRequest("the d cookie is missing or malformed")
@@ -169,32 +193,24 @@ def parse_request(message: object) -> tuple[str, str, str, list[dict]]:
         and user_agent == user_agent.strip()
     ):
         raise BadRequest("the user agent is missing or malformed")
-    if not isinstance(teams, list) or len(teams) > MAX_TEAMS:
-        raise BadRequest(f"teams must be a list of at most {MAX_TEAMS}")
-    seen: set[str] = set()
-    for team in teams:
-        if not isinstance(team, dict) or set(team) != TEAM_KEYS:
-            raise BadRequest("a team must have exactly id, name, domain, token and check")
-        if not _matches(team["id"], r"[TE][A-Z0-9]+", 32) or team["id"] in seen:
-            raise BadRequest("a team id is malformed or repeated")
-        if not isinstance(team["name"], str) or len(team["name"]) > MAX_NAME:
-            raise BadRequest("a team name is malformed")
-        domain = team["domain"]
-        # "" means unknown.
-        if domain != "" and not (rt.valid_domain(domain) and len(domain) <= MAX_DOMAIN):
-            raise BadRequest("a team domain is malformed")
-        if not _matches(team["token"], r"xoxc-[A-Za-z0-9-]+", MAX_TOKEN):
-            raise BadRequest("a team token is malformed")
-        if not _valid_check(team["check"]):
-            raise BadRequest("a team check is malformed")
-        seen.add(team["id"])
-    return "tokens", d, user_agent, teams
+    if not isinstance(items, list) or not 0 < len(items) <= MAX_TEAMS:
+        raise BadRequest(f"items must be a list of 1 to {MAX_TEAMS}")
+    for item in items:
+        if not isinstance(item, dict) or set(item) != ITEM_KEYS:
+            raise BadRequest("an item must have exactly team, action and name")
+        if item["action"] not in ACTIONS:
+            raise BadRequest("an action must be update, add or move")
+        if not isinstance(item["name"], str) or len(item["name"]) > MAX_NAME:
+            raise BadRequest("a workspace name is malformed")
+        _check_team(item["team"])
+    return message
 
 
-# --- the refresh ------------------------------------------------------------
+# --- the configured workspaces ----------------------------------------------
 
 
-def refresh(d: str, user_agent: str, teams: list[dict], scrub: Scrubber) -> dict:
+def load_config(scrub: Scrubber) -> tuple[Path, dict, Path, dict]:
+    """(workspaces file, its data, mapping file, its data)."""
     path = rt.service_workspaces_file()
     data = rt.load_workspaces(path)
     for entry in data["workspaces"]:
@@ -202,86 +218,165 @@ def refresh(d: str, user_agent: str, teams: list[dict], scrub: Scrubber) -> dict
             if key.endswith("_token"):
                 scrub.add(value)
     settings_path = rt.config_dir() / "token-refresh.json"
-    settings = rt.load_settings(settings_path)
+    return path, data, settings_path, rt.load_settings(settings_path)
+
+
+def mapped_team(mapping: dict, name: str) -> str:
+    team_id = mapping.get(name, {}).get("team_id")
+    return team_id if _matches(team_id, TEAM_ID_PATTERN, 32) else ""
+
+
+def list_workspaces(scrub: Scrubber) -> dict:
+    """The configured workspaces, without tokens, and how they last started."""
+    _, data, _, settings = load_config(scrub)
     mapping = settings["workspaces"]
+    try:
+        states, unread = rt.log_states(rt.service_log_path()), ""
+    except OSError:
+        states, unread = {}, "the server log cannot be read"
 
-    by_id = {t["id"]: t for t in teams}
-    used: set[str] = set()
-    results: dict[str, dict] = {}
-    updates: dict[str, tuple[str, str]] = {}
-    domains: dict[str, str] = {}
-
-    def result(name: str, team: object, status: str, detail: object = "") -> None:
-        results[name] = {
-            "workspace": scrub(name, 80),
-            "team": scrub(team, 80),
-            "status": status,
-            "detail": scrub(detail),
-        }
-
+    workspaces = []
     for entry in data["workspaces"]:
         name = entry["name"]
-        known = mapping.get(name, {})
-        team_id = known.get("team_id")
-        if isinstance(team_id, str) and team_id:
-            used.add(team_id)
+        domain = mapping.get(name, {}).get("domain")
+        state, error = states.get(name, ("", ""))
+        if state == "ready":
+            status, detail = "working", ""
+        elif state == "failed":
+            status, detail = "failed", error
+        elif state == "retrying":
+            status, detail = "failed", f"the server is still retrying: {error}"
+        elif state == "authenticated":
+            status, detail = "unknown", "signed in, not reported ready yet"
         else:
-            team_id = ""
-        if not entry.get("xoxc_token"):
-            continue
-        if not team_id:
-            result(name, "", "invalid", f"no Slack team is set for this workspace in {settings_path}")
-            continue
-        team = by_id.get(team_id)
-        if team is None:
-            result(name, known.get("domain") or team_id, "not_signed_in")
-            continue
+            status, detail = "unknown", unread
+        workspaces.append({
+            "name": scrub(name, 80),
+            "team_id": mapped_team(mapping, name) or None,
+            "domain": domain if rt.valid_domain(domain) else None,
+            "status": status,
+            "detail": scrub(detail),
+        })
+    default = data.get("default_workspace")
+    return {
+        "ok": True,
+        "workspaces": workspaces,
+        "default_workspace": scrub(default, 80) if isinstance(default, str) else "",
+    }
+
+
+# --- apply ------------------------------------------------------------------
+
+
+def find_problems(items: list[dict], data: dict, mapping: dict, scrub: Scrubber) -> list[str]:
+    """Why the request cannot be applied; [] when it can."""
+    entries = {w["name"]: w for w in data["workspaces"]}
+    problems: list[str] = []
+    names: set[str] = set()
+    team_ids: set[str] = set()
+    for item in items:
+        action, name, team = item["action"], item["name"], item["team"]
+        label = scrub(name, 40)
+        team_label = scrub(team["name"], 80) or team["id"]
+        if name in names:
+            problems.append(f"the name {label} is picked twice")
+        if team["id"] in team_ids:
+            problems.append(f"the Slack workspace {team_label} is picked twice")
+        names.add(name)
+        team_ids.add(team["id"])
+
         check = team["check"]
         # Scrubbed before auth_problem shortens them.
-        problem = rt.auth_problem(
+        failed = rt.auth_problem(
             {**check, "team_id": scrub(check["team_id"]), "error": scrub(check["error"])},
-            team_id,
+            team["id"],
         )
-        if problem:
-            result(name, team["name"], "invalid", f"the check in Chrome failed: {problem}")
-            continue
-        updates[name] = (team["token"], d)
+        if failed:
+            problems.append(f"{label}: the check in Chrome failed: {failed}")
+
+        used_by = [n for n in mapping if mapped_team(mapping, n) == team["id"]]
+        if action == "update":
+            if name not in entries:
+                problems.append(f"{label}: there is no such workspace")
+            elif mapped_team(mapping, name) != team["id"]:
+                problems.append(f"{label}: {team_label} is not the Slack workspace it points to")
+        elif action == "add":
+            if not re.fullmatch(NAME_PATTERN, name):
+                problems.append(
+                    f'"{label}" is not a valid name: use lower-case letters, digits, "-" and '
+                    '"_", at most 32, starting with a letter or digit'
+                )
+            elif name in entries or name in mapping:
+                problems.append(f"{label}: this name is already taken")
+            if used_by:
+                problems.append(f"{team_label} is already used by {scrub(used_by[0], 40)}")
+        else:  # move
+            others = [n for n in used_by if n != name]
+            if name not in entries:
+                problems.append(f"{label}: there is no such workspace")
+            elif any(entries[name].get(key) for key in ("xoxp_token", "xoxb_token")):
+                # The server signs in with that token first, so the workspace
+                # would stay where it is.
+                problems.append(
+                    f"{label}: it has an OAuth token, which decides its Slack workspace. For the "
+                    "same Slack workspace, map the name to it in token-refresh.json and open "
+                    "this again"
+                )
+            if others:
+                problems.append(f"{team_label} is already used by {scrub(others[0], 40)}")
+    return list(dict.fromkeys(problems))
+
+
+def save(path, data, settings_path, settings, d: str, items: list[dict], scrub) -> None:
+    """Write the workspaces file and the mapping: both, or neither."""
+    updates = {item["name"]: (item["team"]["token"], d) for item in items}
+    added = [item["name"] for item in items if item["action"] == "add"]
+    mapping = settings["workspaces"]
+    before = json.dumps(mapping, sort_keys=True)
+    for item in items:
+        name, team = item["name"], item["team"]
+        known = dict(mapping.get(name, {}))
+        if known.get("team_id") != team["id"]:
+            known.pop("domain", None)  # it was another team's
+        known["team_id"] = team["id"]
         if team["domain"]:
-            domains[name] = team["domain"]
-        result(name, check["team"] or team["name"], "updated")
+            known["domain"] = team["domain"]
+        mapping[name] = known
 
-    user_agent_updated = False
-    if updates:
-        save_tokens(path, settings_path, settings, updates, domains, scrub)
-        user_agent_updated = restart(user_agent, list(updates), results, scrub)
+    backup = rt.save_tokens(path, updates, added)
+    if json.dumps(mapping, sort_keys=True) != before:
+        try:
+            rt.save_settings(settings_path, settings)
+        except (OSError, rt.Fail) as e:
+            rt.write_json_private(path, data)
+            raise rt.Fail(f"could not write {settings_path} ({e}); nothing was changed") from None
+    done = ", ".join(f"{item['action']} {item['name']}" for item in items)
+    log(scrub, f"saved ({done}) to {path}, old file at {backup}")
 
+
+def apply(d: str, user_agent: str, items: list[dict], scrub: Scrubber) -> dict:
+    path, data, settings_path, settings = load_config(scrub)
+    problems = find_problems(items, data, settings["workspaces"], scrub)
+    if problems:
+        return {"ok": False, "error": "nothing was changed", "problems": problems}
+    save(path, data, settings_path, settings, d, items, scrub)
+
+    results = {
+        item["name"]: {
+            "workspace": scrub(item["name"], 80),
+            "team": scrub(item["team"]["check"]["team"] or item["team"]["name"], 80),
+            "action": item["action"],
+            "status": "updated",
+            "detail": "",
+        }
+        for item in items
+    }
+    user_agent_updated = restart(user_agent, list(results), results, scrub)
     return {
         "ok": True,
         "user_agent_updated": user_agent_updated,
         "results": list(results.values()),
-        "unused_teams": [
-            {"name": scrub(t["name"], 80), "domain": scrub(t["domain"], MAX_DOMAIN)}
-            for t in teams
-            if t["id"] not in used
-        ],
     }
-
-
-def save_tokens(path, settings_path, settings, updates, domains, scrub) -> None:
-    """Write the accepted tokens and the domains they came with."""
-    backup = rt.save_tokens(path, updates)
-    log(scrub, f"saved {', '.join(updates)} to {path}, old file at {backup}")
-
-    changed = False
-    for name, domain in domains.items():
-        if settings["workspaces"][name].get("domain") != domain:
-            settings["workspaces"][name]["domain"] = domain
-            changed = True
-    if changed:
-        try:
-            rt.save_settings(settings_path, settings)
-        except (OSError, rt.Fail) as e:  # the tokens are saved; go on
-            log(scrub, f"could not update {settings_path}: {scrub(e)}")
 
 
 def restart(user_agent: str, names: list[str], results, scrub) -> bool:
@@ -327,15 +422,20 @@ def restart(user_agent: str, names: list[str], results, scrub) -> bool:
 
 
 def handle(message: object, scrub: Scrubber) -> dict:
-    kind, d, user_agent, teams = parse_request(message)
-    if kind == "ping":
+    request = parse_request(message)
+    if request["type"] == "ping":
         return {"ok": True, "version": VERSION}
+    if request["type"] == "list":
+        return list_workspaces(scrub)
+    d, items = request["d"], request["items"]
     scrub.add(d)
-    for team in teams:
-        scrub.add(team["token"])
-    log(scrub, f"tokens request with {len(teams)} team(s)")
-    response = refresh(d, user_agent, teams, scrub)
-    for r in response["results"]:
+    for item in items:
+        scrub.add(item["team"]["token"])
+    log(scrub, f"apply request with {len(items)} item(s)")
+    response = apply(d, request["user_agent"], items, scrub)
+    for problem in response.get("problems", []):
+        log(scrub, f"refused: {problem}")
+    for r in response.get("results", []):
         log(scrub, f"{r['workspace']}: {r['status']} {r['detail']}".rstrip())
     return response
 

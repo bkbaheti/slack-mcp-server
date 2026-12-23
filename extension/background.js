@@ -1,18 +1,22 @@
-// Reads the Slack sign-in from this Chrome, checks it with Slack from inside the
-// Slack page, and gives it to the helper on this Mac (scripts/token_host.py).
-// It runs here, not in the popup, so that closing the popup does not stop it.
-// Nothing here logs a token, and only the Slack page talks to Slack.
+// Reads the Slack sign-ins from this Chrome, checks each with Slack from inside
+// the Slack page, and gives the ones the user picks to the helper on this Mac
+// (scripts/token_host.py). It runs here, not in the popup, so that closing the
+// popup does not stop it. Nothing here logs or keeps a token, the popup never
+// gets one, and only the Slack page talks to Slack.
 "use strict";
 
 const HOST = "com.slack_mcp.tokens";
+const VERSION = 3; // of the requests to the helper
+const SHOW_LAST_MS = 60000;
 const APP = "https://app.slack.com";
 const LOAD_TIMEOUT_MS = 30000;
 const SETTLE_MS = 2000; // Slack writes its sign-in list while the client starts
 const READ_WAIT_MS = 10000;
 const POLL_MS = 500;
-const SIGN_IN = "Sign in to Slack at app.slack.com in this Chrome first, then press the button again.";
+const SIGN_IN = "Sign in to Slack at app.slack.com in this Chrome first, then open this again.";
 const NO_HELPER = "The helper is not installed. In the slack-mcp-server folder run: make install-token-helper";
-const CHECK_LOST = "The Slack tab closed or reloaded during the check. Press the button again.";
+const CHECK_LOST = "The Slack tab closed or reloaded during the check. Try again.";
+const GONE = "A Slack workspace you picked is no longer signed in. Nothing was changed.";
 
 class UserError extends Error {}
 
@@ -79,35 +83,32 @@ async function checkInPage(teams) {
     ? Array.from(value.replace(/xox[a-z]-[^\s"']*/g, "<redacted>")).slice(0, length).join("")
     : "";
 
-  // Throws only when the host gives no answer at all.
-  async function ask(host, token) {
-    const body = new FormData();
-    body.append("token", token);
-    const response = await fetch("https://" + host + "/api/auth.test", {
-      method: "POST",
-      body,
-      credentials: "include",
-      signal: AbortSignal.timeout(20000),
-    });
-    try {
-      return (await response.json()) || {};
-    } catch {
-      return { error: "HTTP " + response.status };
-    }
-  }
-
   const checks = [];
   for (const { token, domain } of teams) {
     const hosts = ["app.slack.com"];
     if (domain) hosts.push(domain + ".slack.com");
-    let answer = { error: "no answer from Slack" };
+    let answer;
+    // The next host is asked only when this one gives no JSON answer.
     for (const host of hosts) {
+      let reason = "no answer from Slack";
       try {
-        answer = await ask(host, token);
-        break;
+        const body = new FormData();
+        body.append("token", token);
+        const response = await fetch("https://" + host + "/api/auth.test", {
+          method: "POST",
+          body,
+          credentials: "include",
+          signal: AbortSignal.timeout(20000),
+        });
+        reason = "HTTP " + response.status;
+        if (response.ok) {
+          answer = (await response.json()) || {};
+          break;
+        }
       } catch {
-        // a network error; try the next host
+        // a network error, or an answer that is not JSON
       }
+      answer = { error: reason };
     }
     checks.push({
       ok: answer.ok === true,
@@ -121,7 +122,9 @@ async function checkInPage(teams) {
   return { userAgent: navigator.userAgent, checks };
 }
 
-async function checkTeams(tabId, teams) {
+// pick chooses which of the signed-in teams to check.
+async function checkTeams(tabId, signedIn, pick) {
+  const teams = pick(signedIn);
   let result;
   try {
     const [frame] = await chrome.scripting.executeScript({
@@ -138,7 +141,7 @@ async function checkTeams(tabId, teams) {
   return { teams, userAgent: result.userAgent, checks: result.checks };
 }
 
-async function checkInNewTab() {
+async function checkInNewTab(pick) {
   const tab = await chrome.tabs.create({ url: APP + "/client", active: false });
   try {
     const loaded = Date.now() + LOAD_TIMEOUT_MS;
@@ -154,7 +157,7 @@ async function checkInNewTab() {
       } catch {
         // between two pages; try again
       }
-      if (teams.length) return await checkTeams(tab.id, teams); // before the tab closes
+      if (teams.length) return await checkTeams(tab.id, teams, pick); // before the tab closes
       if (Date.now() >= deadline) return null;
       await sleep(POLL_MS);
     }
@@ -163,9 +166,9 @@ async function checkInNewTab() {
   }
 }
 
-// The signed-in teams and their checks, from an open Slack tab or a new one.
+// The picked teams and their checks, from an open Slack tab or a new one.
 // null when nobody is signed in.
-async function readAndCheck() {
+async function readAndCheck(pick) {
   for (const tab of await chrome.tabs.query({ url: APP + "/*" })) {
     if (tab.discarded) continue;
     let teams = [];
@@ -174,9 +177,9 @@ async function readAndCheck() {
     } catch {
       // an error page or a closing tab; try the next one
     }
-    if (teams.length) return checkTeams(tab.id, teams);
+    if (teams.length) return checkTeams(tab.id, teams, pick);
   }
-  return checkInNewTab();
+  return checkInNewTab(pick);
 }
 
 // connectNative, not sendNativeMessage: an open port keeps this worker alive
@@ -207,50 +210,101 @@ async function signInCookie() {
   return cookie.value;
 }
 
-async function send() {
+const explain = (e) => e instanceof UserError ? e.message : "The extension failed: " + e.message;
+
+// Every signed-in team and what Slack said about it, without tokens.
+async function readSessions() {
   await signInCookie(); // before any tab is opened
-  const found = await readAndCheck();
+  const found = await readAndCheck((teams) => teams);
   if (!found) throw new UserError(SIGN_IN);
-  const { teams, userAgent, checks } = found;
-  // What the popup shows: no token.
-  const shown = teams.map((team, i) => ({
-    name: team.name,
-    ok: checks[i].ok,
-    user: checks[i].user,
-    error: checks[i].error,
-  }));
-  try {
-    // Read after the checks: Slack may have changed it while answering.
-    const d = await signInCookie();
-    const reply = await askHelper({
-      type: "tokens",
-      version: 2,
-      d,
-      user_agent: userAgent,
-      teams: teams.map((team, i) => {
-        const { ok, team_id, team: teamName, user, error } = checks[i];
-        return { ...team, check: { ok, team_id, team: teamName, user, error } };
-      }),
-    });
-    return { checks: shown, reply };
-  } catch (e) {
-    e.checks = shown;
-    throw e;
-  }
+  return found.teams.map(({ id, name, domain }, i) => {
+    const check = found.checks[i];
+    const ok = check.ok && check.team_id === id;
+    const error = ok ? "" : check.ok ? "signed in to another team" : check.error || "not ok";
+    return { id, name, domain, ok, error };
+  });
 }
 
-let running = null; // one run at a time, also after the popup is reopened
+// What the popup shows: the server's workspaces and Chrome's Slack sessions.
+async function load() {
+  const [listed, read] = await Promise.all([
+    askHelper({ type: "list", version: VERSION }).then(
+      (reply) => reply && reply.ok
+        ? { workspaces: reply.workspaces }
+        : { listError: "The helper reported a problem: " + ((reply && reply.error) || "no answer") },
+      (e) => ({ listError: explain(e) }),
+    ),
+    readSessions().then(
+      (sessions) => ({ sessions }),
+      (e) => ({ sessionError: explain(e) }),
+    ),
+  ]);
+  return { ...listed, ...read };
+}
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || message.type !== "send") return false;
+// selections: [{ id, action, name }]. The tokens are read and checked again
+// here, so none is kept while the popup is open.
+async function apply(selections) {
+  await signInCookie();
+  const found = await readAndCheck((teams) => selections.map(({ id }) => {
+    const team = teams.find((t) => t.id === id);
+    if (!team) throw new UserError(GONE);
+    return team;
+  }));
+  if (!found) throw new UserError(SIGN_IN);
+  const { teams, userAgent, checks } = found;
+  // Read after the checks: Slack may have changed it while answering.
+  const d = await signInCookie();
+  const reply = await askHelper({
+    type: "apply",
+    version: VERSION,
+    d,
+    user_agent: userAgent,
+    items: selections.map(({ action, name }, i) => {
+      const { ok, team_id, team, user, error } = checks[i];
+      return { team: { ...teams[i], check: { ok, team_id, team, user, error } }, action, name };
+    }),
+  });
+  return { reply };
+}
+
+// The result of the last run, for a popup that is opened again.
+async function lastResult() {
+  const { last } = await chrome.storage.session.get("last");
+  return last && Date.now() - last.at < SHOW_LAST_MS ? last.result : null;
+}
+
+let loading = null; // one read at a time, also after the popup is reopened
+let running = null; // and one run
+
+function startLoad() {
+  if (!loading) loading = load().finally(() => { loading = null; });
+  return loading;
+}
+
+function startApply(selections) {
   if (!running) {
-    running = send()
-      .catch((e) => ({
-        checks: e.checks,
-        error: e instanceof UserError ? e.message : "The extension failed: " + e.message,
-      }))
+    running = apply(selections)
+      .catch((e) => ({ error: explain(e) }))
+      .then(async (result) => {
+        await chrome.storage.session.set({ last: { result, at: Date.now() } }).catch(() => {});
+        return result;
+      })
       .finally(() => { running = null; });
   }
-  running.then(sendResponse);
+  return running;
+}
+
+const handlers = {
+  load: () => startLoad(),
+  apply: (message) => startApply(message.selections),
+  state: async () => ({ busy: Boolean(running), last: await lastResult() }),
+  wait: async () => running || lastResult(),
+};
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  const handler = message && Object.hasOwn(handlers, message.type) && handlers[message.type];
+  if (!handler) return false;
+  handler(message).then(sendResponse, (e) => sendResponse({ error: explain(e) }));
   return true; // the answer comes later
 });

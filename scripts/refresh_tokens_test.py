@@ -104,6 +104,28 @@ def test_update_tokens_touches_only_token_fields():
     assert list(new["workspaces"][0]) == list(data["workspaces"][0])
 
 
+def test_save_tokens_adds_new_workspaces_at_the_end(tmp_path):
+    path = write(tmp_path / "workspaces.json", workspaces())
+    rt.save_tokens(path, {"new": ("xoxc-new", D_NEW)}, ["new"])
+    data = json.loads(path.read_text())
+    assert data["workspaces"][:3] == workspaces()["workspaces"]
+    assert data["workspaces"][3] == {"name": "new", "xoxc_token": "xoxc-new", "xoxd_token": D_NEW}
+    assert data["default_workspace"] == "pro"
+
+
+@pytest.mark.parametrize("updates, added, why", [
+    ({"gone": ("x", "y")}, [], "was removed"),
+    ({"hw": ("x", "y")}, ["hw"], "was added"),
+])
+def test_save_tokens_writes_nothing_when_the_file_changed(tmp_path, updates, added, why):
+    path = write(tmp_path / "workspaces.json", workspaces())
+    before = path.read_bytes()
+    with pytest.raises(rt.Fail, match=why):
+        rt.save_tokens(path, updates, added)
+    assert path.read_bytes() == before
+    assert list(tmp_path.glob("*.bak-*")) == []
+
+
 def test_save_tokens_backs_up_and_keeps_mode(tmp_path):
     path = write(tmp_path / "workspaces.json", workspaces())
     original = path.read_bytes()
